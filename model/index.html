@@ -1,0 +1,928 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Virtual World — forest model</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1014;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #gl { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  #gl.dragging { cursor: grabbing; }
+  .panel {
+    position: fixed; left: 16px; top: 16px; padding: 12px 14px;
+    background: rgba(8, 14, 18, 0.62); border: 1px solid rgba(150, 200, 220, 0.16);
+    border-radius: 12px; backdrop-filter: blur(8px); color: #e8f2f6;
+    font-size: 13px; line-height: 1.45; pointer-events: none; max-width: 62vw;
+  }
+  .panel b { font-weight: 600; letter-spacing: .04em; font-size: 12px;
+    text-transform: uppercase; color: #8fd0c4; }
+  .panel .sub { color: #9fb4bd; font-size: 12px; }
+  .panel .stat { color: #cfe6ec; font-variant-numeric: tabular-nums; }
+  #hint { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    color: #b9ccd4; font-size: 12px; letter-spacing: .02em;
+    background: rgba(8,14,18,.5); padding: 7px 14px; border-radius: 999px;
+    border: 1px solid rgba(150,200,220,.12); pointer-events: none; white-space: nowrap; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; padding: 24px;
+    color: #ffd7d7; background: #1a0d0d; font-size: 14px; text-align: center; }
+  @media (max-width: 620px) { .panel { font-size: 12px; padding: 10px; } #hint { font-size: 11px; } }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="panel">
+  <b>Virtual World</b><br>
+  <span class="sub">conifer forest · river valley · procedural model</span><br>
+  <span class="stat" id="stats">building…</span>
+</div>
+<div id="hint">drag to orbit · scroll or pinch to zoom</div>
+<div id="err"></div>
+<script>
+"use strict";
+(function () {
+/* ==== src/00-boot.js ==== */
+// BOOT — canvas, WebGL context, fatal error surface
+  const canvas = document.getElementById("gl");
+  const statsEl = document.getElementById("stats");
+  const errEl = document.getElementById("err");
+
+  function fail(msg) {
+    errEl.style.display = "grid";
+    errEl.textContent = msg;
+    throw new Error(msg);
+  }
+
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
+  if (!gl) fail("This browser does not support WebGL2.");
+
+/* ==== src/10-math.js ==== */
+// MATH
+  // ---------------------------------------------------------------- math
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  // phones get a lighter model: the scene is a single static mesh, so this only
+  // changes how many plants are baked in
+  const LITE = (typeof navigator !== "undefined") &&
+    ((navigator.hardwareConcurrency || 8) <= 4 || Math.min(screen.width, screen.height) < 500);
+  const DENSITY = LITE ? 0.55 : 1.0;
+  const rnd = mulberry32(20241223);
+  const rr = (a, b) => a + (b - a) * rnd();
+
+  // value noise
+  function hash2(x, y) {
+    let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return h - Math.floor(h);
+  }
+  function vnoise(x, y) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+    return lerp(lerp(a, b, u), lerp(c, d, u), v);
+  }
+  function fbm(x, y, oct) {
+    let v = 0, amp = 0.5, f = 1;
+    for (let i = 0; i < oct; i++) { v += amp * vnoise(x * f, y * f); f *= 2.03; amp *= 0.5; }
+    return v;
+  }
+
+/* ==== src/20-world.js ==== */
+// WORLD SHAPE
+  // ---------------------------------------------------------------- world shape
+  const HALF = 170;            // metres from centre
+  const RIVER_WATER_Y = -1.0;
+
+  function riverX(z) {
+    return Math.sin(z * 0.017) * 20 + Math.sin(z * 0.043 + 1.7) * 7 + Math.sin(z * 0.009 + 0.4) * 12;
+  }
+
+  function groundHeight(x, z) {
+    const nx = x * 0.0085, nz = z * 0.0085;
+    let h = (fbm(nx, nz, 4) - 0.5) * 26;
+    // hills that grow toward the edge of the model, so the view is enclosed
+    const r = Math.hypot(x, z) / HALF;
+    h += smoothstep(0.30, 1.05, r) * 46;
+    // one ridge across the back
+    const ridge = Math.max(0, fbm(x * 0.006 + 3.1, z * 0.006 + 7.7, 4) - 0.42);
+    h += Math.pow(ridge, 1.7) * 150;
+    // the river valley: blend the ground down to a flat bed near the channel
+    const d = Math.abs(x - riverX(z));
+    const bank = smoothstep(5, 30, d);
+    h = h * bank + (-2.6) * (1 - bank);
+    // a soft levee just above the water so a gravel bar can form
+    h += Math.exp(-Math.pow((d - 18) / 9, 2)) * 0.9;
+    return h;
+  }
+
+  const canopyAt = (x, z) => fbm(x * 0.011 + 40, z * 0.011 + 12, 3);
+  const slopeAt = (x, z) => {
+    const e = 1.4;
+    const dx = groundHeight(x + e, z) - groundHeight(x - e, z);
+    const dz = groundHeight(x, z + e) - groundHeight(x, z - e);
+    return Math.hypot(dx, dz) / (2 * e);
+  };
+
+/* ==== src/30-light.js ==== */
+// BAKED LIGHT
+  // ---------------------------------------------------------------- baked light
+  const SUN = (() => { const v = [0.55, 0.72, 0.42]; const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; })();
+
+  // How much sun reaches a point: march towards the sun through the height field.
+  function sunVis(x, y, z) {
+    let t = 1.2;
+    for (let k = 0; k < 22; k++) {
+      const px = x + SUN[0] * t, py = y + SUN[1] * t, pz = z + SUN[2] * t;
+      if (py > 90) break;
+      if (groundHeight(px, pz) > py) return clamp(t / 55, 0, 1) * 0.9;
+      t *= 1.22;
+    }
+    return 1.0;
+  }
+
+  // Sky occlusion in the hollows, so valleys sit down in the ground.
+  function valleyAO(x, y, z) {
+    let occ = 0, n = 0;
+    for (let a = 0; a < 8; a++) {
+      const ang = (a / 8) * Math.PI * 2;
+      for (let r = 4; r <= 20; r += 8) {
+        const gx = x + Math.cos(ang) * r, gz = z + Math.sin(ang) * r;
+        const rise = groundHeight(gx, gz) - y;
+        occ += clamp(rise / (r * 1.4), 0, 1);
+        n++;
+      }
+    }
+    return 1.0 - 0.45 * (occ / Math.max(1, n));
+  }
+
+/* ==== src/40-mesh.js ==== */
+// MESH BUILDER
+  // ---------------------------------------------------------------- mesh builder
+  // Baked lighting multiplier: plants are darkened by how much sun reaches them.
+  let shadeScale = 1.0;
+  const scale3 = (c) => [c[0] * shadeScale, c[1] * shadeScale, c[2] * shadeScale];
+
+  function newMesh() { return { v: [], n: [], c: [], i: [] }; }
+  function tri(m, p0, p1, p2, n0, n1, n2, c0, c1, c2) {
+    if (shadeScale !== 1.0) { c0 = scale3(c0); c1 = scale3(c1); c2 = scale3(c2); }
+    const base = m.v.length / 3;
+    m.v.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+    m.n.push(n0[0], n0[1], n0[2], n1[0], n1[1], n1[2], n2[0], n2[1], n2[2]);
+    m.c.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]);
+    m.i.push(base, base + 1, base + 2);
+  }
+  function quad(m, a, b, c, d, n, ca, cb, cc, cd) {
+    tri(m, a, b, c, n, n, n, ca, cb, cc);
+    tri(m, a, c, d, n, n, n, ca, cc, cd);
+  }
+
+  function addTube(m, a, b, r0, r1, seg, c0, c1) {
+    const ax = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const len = Math.hypot(ax[0], ax[1], ax[2]) || 1e-6;
+    const dir = [ax[0] / len, ax[1] / len, ax[2] / len];
+    let up = Math.abs(dir[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    const u = [dir[1] * up[2] - dir[2] * up[1], dir[2] * up[0] - dir[0] * up[2], dir[0] * up[1] - dir[1] * up[0]];
+    const ul = Math.hypot(u[0], u[1], u[2]) || 1e-6;
+    u[0] /= ul; u[1] /= ul; u[2] /= ul;
+    const v = [dir[1] * u[2] - dir[2] * u[1], dir[2] * u[0] - dir[0] * u[2], dir[0] * u[1] - dir[1] * u[0]];
+    for (let i = 0; i < seg; i++) {
+      const t0 = (i / seg) * Math.PI * 2, t1 = ((i + 1) / seg) * Math.PI * 2;
+      const d0 = [Math.cos(t0) * u[0] + Math.sin(t0) * v[0], Math.cos(t0) * u[1] + Math.sin(t0) * v[1], Math.cos(t0) * u[2] + Math.sin(t0) * v[2]];
+      const d1 = [Math.cos(t1) * u[0] + Math.sin(t1) * v[0], Math.cos(t1) * u[1] + Math.sin(t1) * v[1], Math.cos(t1) * u[2] + Math.sin(t1) * v[2]];
+      const a0 = [a[0] + d0[0] * r0, a[1] + d0[1] * r0, a[2] + d0[2] * r0];
+      const a1 = [a[0] + d1[0] * r0, a[1] + d1[1] * r0, a[2] + d1[2] * r0];
+      const b0 = [b[0] + d0[0] * r1, b[1] + d0[1] * r1, b[2] + d0[2] * r1];
+      const b1 = [b[0] + d1[0] * r1, b[1] + d1[1] * r1, b[2] + d1[2] * r1];
+      tri(m, a0, b0, a1, d0, d0, d1, c0, c1, c1);
+      tri(m, a1, b0, b1, d1, d0, d1, c1, c1, c1);
+    }
+  }
+
+  function addBlob(m, cx, cy, cz, radius, seg, rings, cLo, cHi, jitter, squashY) {
+    squashY = squashY === undefined ? 1 : squashY;
+    const verts = [], nrms = [], cols = [];
+    for (let i = 0; i <= rings; i++) {
+      const phi = (i / rings) * Math.PI;
+      for (let j = 0; j < seg; j++) {
+        const th = (j / seg) * Math.PI * 2;
+        const d = [Math.sin(phi) * Math.cos(th), Math.cos(phi), Math.sin(phi) * Math.sin(th)];
+        const rad = radius * (1 + (rnd() - 0.5) * 2 * jitter);
+        const p = [cx + d[0] * rad, cy + d[1] * rad * squashY, cz + d[2] * rad];
+        verts.push(p);
+        nrms.push(d);
+        const t = clamp((p[1] - (cy - radius * squashY)) / (2 * radius * squashY), 0, 1);
+        cols.push(mix3(cLo, cHi, t));
+      }
+    }
+    for (let i = 0; i < rings; i++) {
+      for (let j = 0; j < seg; j++) {
+        const j1 = (j + 1) % seg;
+        const i0 = i * seg + j, i1 = i * seg + j1;
+        const i2 = (i + 1) * seg + j, i3 = (i + 1) * seg + j1;
+        if (i !== 0) tri(m, verts[i0], verts[i2], verts[i1], nrms[i0], nrms[i2], nrms[i1], cols[i0], cols[i2], cols[i1]);
+        if (i !== rings - 1) tri(m, verts[i1], verts[i2], verts[i3], nrms[i1], nrms[i2], nrms[i3], cols[i1], cols[i2], cols[i3]);
+      }
+    }
+  }
+
+  function addCone(m, cx, cy, cz, radius, height, seg, cLo, cHi, ragged) {
+    const rim = [], dirs = [];
+    for (let j = 0; j < seg; j++) {
+      const t = (j / seg) * Math.PI * 2;
+      const d = [Math.cos(t), 0, Math.sin(t)];
+      const r = radius * (1 - ragged * rnd());
+      rim.push([cx + d[0] * r, cy + (rnd() - 0.5) * height * 0.08, cz + d[2] * r]);
+      dirs.push(d);
+    }
+    const apex = [cx, cy + height, cz];
+    for (let j = 0; j < seg; j++) {
+      const j1 = (j + 1) % seg;
+      const n0 = [(dirs[j][0] * 0.8), 0.55, (dirs[j][2] * 0.8)];
+      const n1 = [(dirs[j1][0] * 0.8), 0.55, (dirs[j1][2] * 0.8)];
+      const l0 = Math.hypot(n0[0], n0[1], n0[2]), l1 = Math.hypot(n1[0], n1[1], n1[2]);
+      tri(m, rim[j], apex, rim[j1],
+        [n0[0] / l0, n0[1] / l0, n0[2] / l0], [0, 1, 0], [n1[0] / l1, n1[1] / l1, n1[2] / l1],
+        cLo, cHi, cLo);
+    }
+  }
+
+  function addBlade(m, base, dir, height, width, cBase, cTip, segs, curve) {
+    const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+    const d = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+    let side = [d[2], 0, -d[0]];
+    const sl = Math.hypot(side[0], side[2]) || 1e-6;
+    side = [side[0] / sl, 0, side[2] / sl];
+    let prevL = base, prevR = base;
+    for (let i = 1; i <= segs; i++) {
+      const t = i / segs;
+      const c = [
+        base[0] + d[0] * height * t + curve[0] * t * t,
+        base[1] + d[1] * height * t + curve[1] * t * t,
+        base[2] + d[2] * height * t + curve[2] * t * t
+      ];
+      const w = width * (1 - t * 0.9) * 0.5;
+      const l = [c[0] - side[0] * w, c[1], c[2] - side[2] * w];
+      const r = [c[0] + side[0] * w, c[1], c[2] + side[2] * w];
+      const n = [side[1] * d[2] - side[2] * d[1], side[2] * d[0] - side[0] * d[2], side[0] * d[1] - side[1] * d[0]];
+      const nl = Math.hypot(n[0], n[1], n[2]) || 1e-6;
+      const nn = [n[0] / nl * 0.45, Math.abs(n[1] / nl) * 0.2 + 0.75, n[2] / nl * 0.45];
+      const cc = mix3(cBase, cTip, t);
+      if (i === 1) {
+        tri(m, base, l, r, nn, nn, nn, cBase, cc, cc);
+      } else {
+        quad(m, prevL, l, r, prevR, nn, mix3(cBase, cTip, (i - 1) / segs), cc, cc, mix3(cBase, cTip, (i - 1) / segs));
+      }
+      prevL = l; prevR = r;
+    }
+  }
+
+/* ==== src/50-palette.js ==== */
+// PALETTE
+  // ---------------------------------------------------------------- palette
+  const BARK_D = [0.20, 0.16, 0.11], BARK_L = [0.40, 0.33, 0.24];
+  const MOSS = [0.20, 0.31, 0.10];
+  const LEAF_D = [0.11, 0.19, 0.08], LEAF_M = [0.20, 0.32, 0.13], LEAF_S = [0.38, 0.50, 0.20];
+  const CON_D = [0.032, 0.082, 0.050], CON_S = [0.150, 0.275, 0.120];
+  const GRASS_D = [0.10, 0.19, 0.07], GRASS_S = [0.42, 0.55, 0.22];
+  const FERN_D = [0.09, 0.18, 0.06], FERN_S = [0.31, 0.48, 0.15];
+  const ROCK_D = [0.22, 0.21, 0.19], ROCK_L = [0.45, 0.43, 0.39];
+  const GRAVEL_D = [0.34, 0.33, 0.30], GRAVEL_L = [0.58, 0.56, 0.50];
+
+/* ==== src/60-flora.js ==== */
+// SPECIES
+  // ---------------------------------------------------------------- species
+  function tint(c, k) { return [c[0] * k, c[1] * k, c[2] * k]; }
+
+  function conifer(m, x, y, z, scale) {
+    const shade = rr(0.78, 1.18);
+    const h = rr(11, 18) * scale;
+    addTube(m, [x, y, z], [x, y + h * 0.40, z], 0.26 * scale, 0.10 * scale, 5,
+      mix3(BARK_D, MOSS, 0.5), BARK_L);
+    addTube(m, [x, y + h * 0.40, z], [x, y + h * 0.96, z], 0.10 * scale, 0.03 * scale, 4, BARK_D, BARK_L);
+    const layers = 12;
+    const lean = rr(-0.18, 0.18) * scale;
+    for (let i = 0; i < layers; i++) {
+      const t = i / (layers - 1);
+      const cy = y + h * (0.30 + 0.62 * t) + rr(-0.18, 0.18) * scale;
+      const rad = lerp(2.05, 0.20, Math.pow(t, 0.78)) * scale * rr(0.66, 1.24);
+      addCone(m, x + lean * t + rr(-0.14, 0.14) * scale, cy, z + lean * t * 0.6 + rr(-0.14, 0.14) * scale,
+        rad, h * 0.20 * lerp(1, 0.36, t), 6,
+        tint(CON_D, shade), tint(mix3(CON_S, CON_D, 0.20 + t * 0.55), shade), 0.5);
+    }
+  }
+
+  function birch(m, x, y, z, scale) {
+    const shade = rr(0.82, 1.2);
+    const h = rr(6, 9) * scale;
+    const lean = rr(-0.3, 0.3);
+    addTube(m, [x, y, z], [x + lean, y + h * 0.9, z], 0.13 * scale, 0.05 * scale, 5,
+      [0.78, 0.77, 0.74], [0.62, 0.60, 0.56]);
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + rr(-0.6, 0.6);
+      const d = rr(0.1, 0.9) * scale;
+      addBlob(m, x + lean + Math.cos(a) * d, y + h * (0.72 + rr(-0.05, 0.22)), z + Math.sin(a) * d,
+        rr(0.75, 1.25) * scale, 6, 3, tint(LEAF_M, shade), tint(LEAF_S, shade), 0.3, 0.9);
+    }
+  }
+
+  function broadleaf(m, x, y, z, scale) {
+    const shade = rr(0.78, 1.15);
+    const h = rr(5, 7.5) * scale;
+    const lean = [rr(-0.3, 0.3), 0, rr(-0.3, 0.3)];
+    const mid = [x + lean[0] * 0.5, y + h * 0.55, z + lean[2] * 0.5];
+    const top = [x + lean[0], y + h * 0.86, z + lean[2]];
+    addTube(m, [x, y, z], mid, 0.30 * scale, 0.19 * scale, 6, mix3(BARK_D, MOSS, 0.45), BARK_L);
+    addTube(m, mid, top, 0.19 * scale, 0.10 * scale, 5, BARK_D, BARK_L);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2 + rr(-0.6, 0.6);
+      const from = [lerp(mid[0], top[0], 0.3), lerp(mid[1], top[1], 0.3), lerp(mid[2], top[2], 0.3)];
+      const to = [from[0] + Math.cos(a) * rr(0.9, 1.6) * scale, from[1] + rr(0.5, 1.1) * scale,
+        from[2] + Math.sin(a) * rr(0.9, 1.6) * scale];
+      addTube(m, from, to, 0.09 * scale, 0.04 * scale, 4, BARK_D, BARK_L);
+    }
+    const crown = [top[0], top[1] + h * 0.1, top[2]];
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2 + rr(-0.7, 0.7);
+      const d = rr(0.15, 1.5) * scale;
+      addBlob(m, crown[0] + Math.cos(a) * d * 1.25, crown[1] + rr(-0.6, 1.4) * scale, crown[2] + Math.sin(a) * d * 1.25,
+        rr(0.85, 1.5) * scale, 6, 3, tint(LEAF_D, shade),
+        tint(mix3(LEAF_M, LEAF_S, rr(0.25, 1)), shade), 0.38, 0.82);
+    }
+  }
+
+  function fern(m, x, y, z, scale) {
+    const fronds = 7;
+    for (let f = 0; f < fronds; f++) {
+      const a = (f / fronds) * Math.PI * 2 + rr(-0.35, 0.35);
+      const dir = [Math.cos(a), 0.55, Math.sin(a)];
+      const len = rr(0.45, 0.9) * scale;
+      const curve = [Math.cos(a) * len * 0.35, len * 0.45, Math.sin(a) * len * 0.35];
+      addBlade(m, [x, y + 0.03, z], dir, len, 0.14 * scale, FERN_D, FERN_S, 3, curve);
+      for (let k = 1; k <= 3; k++) {
+        const t = k / 4;
+        const px = x + Math.cos(a) * len * t * 0.9;
+        const pz = z + Math.sin(a) * len * t * 0.9;
+        const py = y + 0.03 + len * 0.5 * t + curve[1] * t * t;
+        for (const s of [-1, 1]) {
+          const la = a + s * 1.35;
+          addBlade(m, [px, py, pz], [Math.cos(la), 0.35, Math.sin(la)],
+            0.13 * scale * (1 - t * 0.3), 0.06 * scale, FERN_D, FERN_S, 2, [0, -0.02, 0]);
+        }
+      }
+    }
+  }
+
+  function grassTuft(m, x, y, z, scale) {
+    const blades = 9;
+    for (let b = 0; b < blades; b++) {
+      const a = (b / blades) * Math.PI * 2 + rr(-0.4, 0.4);
+      const spread = rr(0.15, 0.65);
+      const dir = [Math.cos(a) * spread, 1, Math.sin(a) * spread];
+      const hgt = rr(0.4, 1.0) * scale;
+      const curve = [Math.cos(a) * hgt * 0.25, 0, Math.sin(a) * hgt * 0.25];
+      addBlade(m, [x + rr(-0.08, 0.08), y, z + rr(-0.08, 0.08)], dir, hgt, rr(0.05, 0.09) * scale,
+        GRASS_D, rnd() > 0.25 ? GRASS_S : [0.55, 0.50, 0.26], 3, curve);
+    }
+  }
+
+  function boulder(m, x, y, z, scale) {
+    addBlob(m, x, y + 0.55 * scale, z, rr(0.7, 1.15) * scale, 6, 4, ROCK_D, ROCK_L, 0.24, 0.78);
+  }
+
+/* ==== src/70-scene.js ==== */
+// BUILD THE SCENE
+  // ---------------------------------------------------------------- build the scene
+  const terrain = newMesh();
+  const veg = newMesh();
+
+  const GRID = 168;
+  const step = (HALF * 2) / GRID;
+  const SG = GRID + 1;
+  const heights = new Float32Array(SG * SG);
+  for (let j = 0; j <= GRID; j++) {
+    for (let i = 0; i <= GRID; i++) heights[j * SG + i] = groundHeight(-HALF + i * step, -HALF + j * step);
+  }
+
+/* ==== src/71-scatter.js ==== */
+// SCATTER FIRST
+  // ---------------------------------------------------------------- scatter first
+  // Trees are placed before the ground is coloured, so the canopy can shade it.
+  const instances = [];
+  const occupied = new Set();
+  const cellKey = (x, z) => (Math.floor(x / 4) + "," + Math.floor(z / 4));
+  const TREE_MIN_D = 15;
+  let trees = 0, ferns = 0, tufts = 0, rocks = 0;
+
+  for (let n = 0; n < Math.round(15000 * DENSITY); n++) {
+    const x = rr(-HALF + 6, HALF - 6);
+    const z = rr(-HALF + 6, HALF - 6);
+    const y = groundHeight(x, z);
+    if (y < RIVER_WATER_Y + 0.6 || y > 62) continue;
+    const slope = slopeAt(x, z);
+    const canopy = canopyAt(x, z);
+    const dRiver = Math.abs(x - riverX(z));
+
+    if (canopy > 0.37 && slope < 0.55 && dRiver > TREE_MIN_D && rnd() < 0.66) {
+      const key = cellKey(x, z);
+      if (occupied.has(key)) continue;
+      occupied.add(key);
+      const s = rr(0.62, 1.45);
+      const roll = rnd();
+      let kind, crown = 2.2, height = 12;
+      if (roll < 0.03) { kind = "snag"; height = rr(6, 11) * s; crown = 0.4; }
+      else if (roll < 0.72 + (y / 62) * 0.2) { kind = "conifer"; height = 14 * s; crown = 1.9 * s; }
+      else if (roll < 0.87) { kind = "birch"; height = 7.5 * s; crown = 1.6 * s; }
+      else { kind = "broadleaf"; height = 6.2 * s; crown = 2.0 * s; }
+      instances.push({ x, y, z, s, kind, crown, height });
+      trees++;
+      continue;
+    }
+    if (dRiver > 8 && slope < 0.7 && rnd() < 0.34) {
+      instances.push({ x, y, z, s: rr(0.8, 1.4), kind: canopy > 0.34 ? "fern" : "tuft" });
+      if (canopy > 0.34) ferns++; else tufts++;
+      continue;
+    }
+    if (slope > 0.3 && rnd() < 0.06) {
+      instances.push({ x, y, z, s: rr(0.4, 1.2), kind: "rock" });
+      rocks++;
+    }
+  }
+  // cobbles on the bars
+  for (let n = Math.round(520 * DENSITY); n > 0; n--) {
+    const z = rr(-HALF + 4, HALF - 4);
+    const x = riverX(z) + rr(-14, 14);
+    const y = groundHeight(x, z);
+    if (y < RIVER_WATER_Y - 0.3 || y > RIVER_WATER_Y + 2.4) continue;
+    instances.push({ x, y, z, s: rr(0.10, 0.28), kind: "pebble" });
+    rocks++;
+  }
+
+/* ==== src/72-shadow.js ==== */
+// CANOPY SHADOW MAP
+  // ---------------------------------------------------------------- canopy shadow map
+  // Project every crown onto the ground along the sun direction and accumulate it.
+  // This is what puts the forest floor in shade with sun patches, instead of lighting
+  // every square metre of it as if the sky were empty.
+  const shadowGrid = new Float32Array(SG * SG);
+  const sunOffX = SUN[0] / SUN[1], sunOffZ = SUN[2] / SUN[1];
+  function stampShadow(gx, gz, radius, strength) {
+    const ci = Math.round((gx + HALF) / step), cj = Math.round((gz + HALF) / step);
+    const rc = Math.ceil(radius / step);
+    for (let j = cj - rc; j <= cj + rc; j++) {
+      if (j < 0 || j > GRID) continue;
+      for (let i = ci - rc; i <= ci + rc; i++) {
+        if (i < 0 || i > GRID) continue;
+        const dx = (i - ci) * step, dz = (j - cj) * step;
+        const d = Math.hypot(dx, dz) / radius;
+        if (d > 1) continue;
+        const f = (1 - d * d) * strength;
+        const k = j * SG + i;
+        shadowGrid[k] = Math.min(0.95, shadowGrid[k] + f);
+      }
+    }
+  }
+  for (const it of instances) {
+    if (it.kind === "conifer" || it.kind === "birch" || it.kind === "broadleaf") {
+      const h = it.height * 0.72;
+      stampShadow(it.x + sunOffX * h, it.z + sunOffZ * h, it.crown * 1.35, 0.46);
+    }
+  }
+
+  const visStats = { n: 0, sum: 0, min: 1, max: 0, hist: new Array(10).fill(0) };
+
+/* ==== src/73-terrain.js ==== */
+// TERRAIN
+  // ---------------------------------------------------------------- terrain
+  const C_SAND = [0.66, 0.62, 0.48], C_GRASS_D = [0.24, 0.33, 0.14], C_GRASS_L = [0.45, 0.55, 0.25];
+  const C_LITTER = [0.36, 0.31, 0.19], C_MOSS = [0.20, 0.32, 0.11];
+  const C_ROCK = [0.40, 0.39, 0.36], C_SNOW = [0.92, 0.94, 0.96];
+
+  for (let j = 0; j < GRID; j++) {
+    for (let i = 0; i < GRID; i++) {
+      const x0 = -HALF + i * step, z0 = -HALF + j * step;
+      const x1 = x0 + step, z1 = z0 + step;
+      const p00 = [x0, heights[j * SG + i], z0], p10 = [x1, heights[j * SG + i + 1], z0];
+      const p01 = [x0, heights[(j + 1) * SG + i], z1], p11 = [x1, heights[(j + 1) * SG + i + 1], z1];
+
+      const cx = (x0 + x1) * 0.5, cz = (z0 + z1) * 0.5;
+      const h = (p00[1] + p10[1] + p01[1] + p11[1]) * 0.25;
+      const ux = p10[0] - p00[0], uy = p10[1] - p00[1], uz = p10[2] - p00[2];
+      const vx = p01[0] - p00[0], vy = p01[1] - p00[1], vz = p01[2] - p00[2];
+      // u x v points DOWN for this winding, so flip it: the terrain must face the sky
+      let nx = -(uy * vz - uz * vy), ny = -(uz * vx - ux * vz), nz = -(ux * vy - uy * vx);
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      const nrm = [nx, ny, nz];
+      const slope = 1 - ny;
+      const canopy = canopyAt(cx, cz);
+      const dRiver = Math.abs(cx - riverX(cz));
+
+      let col = mix3(C_GRASS_D, C_GRASS_L, clamp(vnoise(cx * 0.06, cz * 0.06) * 1.35, 0, 1));
+      col = tint(col, 0.78 + 0.44 * vnoise(cx * 1.9, cz * 1.9));            // ground speckle
+      col = mix3(col, C_LITTER, smoothstep(0.42, 0.74, canopy) * 0.34);     // leaf litter
+      col = mix3(col, C_MOSS, smoothstep(0.28, 0.60, vnoise(cx * 0.28 + 5, cz * 0.28)) * 0.55);
+      const gravel = smoothstep(0.2, 3.0, dRiver) * (1 - smoothstep(14, 26, dRiver)) * 0.92;
+      col = mix3(col, tint(mix3(GRAVEL_D, GRAVEL_L, vnoise(cx * 1.5, cz * 1.5)), 0.82 + 0.36 * vnoise(cx * 4.0, cz * 4.0)), gravel);
+      col = mix3(col, [0.28, 0.27, 0.23], smoothstep(0.9, -0.2, h - RIVER_WATER_Y) * 0.35);
+      col = mix3(col, C_ROCK, smoothstep(0.34, 0.72, slope));
+      col = mix3(col, C_SNOW, smoothstep(46, 70, h) * (1 - smoothstep(0.55, 0.85, slope)) * 0.9);
+
+      // baked light: canopy shadow + hollow occlusion
+      const shadow = Math.max(shadowGrid[j * SG + i], shadowGrid[j * SG + i + 1],
+        shadowGrid[(j + 1) * SG + i], shadowGrid[(j + 1) * SG + i + 1]);
+      const vis = clamp(1 - shadow * 1.05, 0.28, 1);
+      visStats.n++; visStats.sum += vis; visStats.min = Math.min(visStats.min, vis);
+      visStats.max = Math.max(visStats.max, vis); visStats.hist[Math.min(9, Math.floor(vis * 10))]++;
+      const ao = 0.80 + 0.20 * clamp(ny, 0, 1);
+      const shade = (0.40 + 0.60 * vis) * ao;
+      const lit = [col[0] * shade, col[1] * shade, col[2] * shade];
+
+      tri(terrain, p00, p11, p10, nrm, nrm, nrm, lit, lit, lit);
+      tri(terrain, p00, p01, p11, nrm, nrm, nrm, lit, lit, lit);
+    }
+  }
+
+/* ==== src/74-plants.js ==== */
+// PLANTS
+  // ---------------------------------------------------------------- plants
+  for (const it of instances) {
+    shadeScale = 0.46 + 0.54 * sunVis(it.x, it.y + 0.6, it.z);
+    switch (it.kind) {
+      case "conifer": conifer(veg, it.x, it.y, it.z, it.s); break;
+      case "birch": birch(veg, it.x, it.y, it.z, it.s); break;
+      case "broadleaf": broadleaf(veg, it.x, it.y, it.z, it.s); break;
+      case "snag":
+        addTube(veg, [it.x, it.y, it.z], [it.x + rr(-0.4, 0.4), it.y + it.height, it.z + rr(-0.4, 0.4)],
+          0.22 * it.s, 0.06 * it.s, 5, [0.26, 0.24, 0.20], [0.40, 0.37, 0.31]);
+        break;
+      case "fern": fern(veg, it.x, it.y, it.z, it.s); break;
+      case "tuft": grassTuft(veg, it.x, it.y, it.z, it.s); break;
+      case "rock": boulder(veg, it.x, it.y, it.z, it.s); break;
+      case "pebble": boulder(veg, it.x, it.y, it.z, it.s); break;
+    }
+    shadeScale = 1.0;
+  }
+
+/* ==== src/75-water.js ==== */
+// WATER
+  // ---------------------------------------------------------------- water
+  const water = newMesh();
+  {
+    const segs = 300;
+    const verts = [];
+    for (let i = 0; i <= segs; i++) {
+      const z = -HALF + (i / segs) * HALF * 2;
+      const cx = riverX(z);
+      const dz = 1.5;
+      const dx = riverX(z + dz) - riverX(z - dz);
+      const dl = Math.hypot(dx, dz) || 1;
+      const nx = dz / dl, nz = -dx / dl;
+      const w = 8.5 * (0.85 + 0.25 * Math.sin(z * 0.05));
+      verts.push([cx + nx * w, RIVER_WATER_Y, z + nz * w], [cx - nx * w, RIVER_WATER_Y, z - nz * w]);
+    }
+    for (let i = 0; i < segs; i++) {
+      const a = verts[i * 2], b = verts[i * 2 + 1], c = verts[(i + 1) * 2], d = verts[(i + 1) * 2 + 1];
+      quad(water, a, b, d, c, [0, 1, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1]);
+    }
+  }
+
+  const triCount = (terrain.i.length + veg.i.length + water.i.length) / 3;
+
+/* ==== src/80-renderer.js ==== */
+// GL PLUMBING
+  // ---------------------------------------------------------------- GL plumbing
+  function makeVAO(mesh) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const data = new Float32Array(mesh.v.length / 3 * 9);
+    for (let i = 0, k = 0; i < mesh.v.length / 3; i++) {
+      data[k++] = mesh.v[i * 3]; data[k++] = mesh.v[i * 3 + 1]; data[k++] = mesh.v[i * 3 + 2];
+      data[k++] = mesh.n[i * 3]; data[k++] = mesh.n[i * 3 + 1]; data[k++] = mesh.n[i * 3 + 2];
+      data[k++] = mesh.c[i * 3]; data[k++] = mesh.c[i * 3 + 1]; data[k++] = mesh.c[i * 3 + 2];
+    }
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    const stride = 9 * 4;
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 24);
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(mesh.i), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, count: mesh.i.length };
+  }
+
+  const terrainVAO = makeVAO(terrain);
+  const vegVAO = makeVAO(veg);
+  const waterVAO = makeVAO(water);
+
+  const VS = `#version 300 es
+  precision highp float;
+  layout(location=0) in vec3 aPos;
+  layout(location=1) in vec3 aNrm;
+  layout(location=2) in vec3 aCol;
+  uniform mat4 uViewProj;
+  out vec3 vNrm; out vec3 vCol; out vec3 vWorld;
+  void main() {
+    vWorld = aPos;
+    vNrm = aNrm;
+    vCol = aCol;
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+  }`;
+
+  const FS = `#version 300 es
+  precision highp float;
+  in vec3 vNrm; in vec3 vCol; in vec3 vWorld;
+  uniform vec3 uSunDir;      // direction *towards* the sun
+  uniform vec3 uSunColor;
+  uniform vec3 uSkyColor;
+  uniform vec3 uGroundColor;
+  uniform vec3 uFogColor;
+  uniform vec3 uCamPos;
+  uniform float uFogDensity;
+  uniform float uTwoSided;
+  uniform float uAlpha;
+  uniform float uWater;
+  uniform vec3 uWaterDeep;
+  uniform vec3 uWaterShallow;
+  out vec4 fragColor;
+  void main() {
+    vec3 n = normalize(vNrm);
+    if (uTwoSided > 0.5) {
+      vec3 viewDir = normalize(uCamPos - vWorld);
+      if (dot(n, viewDir) < 0.0) n = -n;
+    }
+    float ndl = max(dot(n, uSunDir), 0.0);
+    // wrapped diffuse for foliage, hard for terrain
+    float wrap = mix(1.0, 0.35, uTwoSided);
+    float diffuse = max((dot(n, uSunDir) + wrap) / (1.0 + wrap), 0.0);
+
+    vec3 hemi = mix(uGroundColor, uSkyColor, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 col = vCol * (uSunColor * diffuse * (0.45 + 0.70 * ndl) + hemi * 1.05);
+
+    if (uWater > 0.5) {
+      vec3 viewDir = normalize(uCamPos - vWorld);
+      float fres = pow(1.0 - max(dot(n, viewDir), 0.0), 4.0);
+      vec3 base = mix(uWaterShallow, uWaterDeep, 0.55);
+      col = mix(base, uSkyColor * 1.05, fres * 0.85);
+      vec3 h = normalize(uSunDir + viewDir);
+      float spec = pow(max(dot(n, h), 0.0), 220.0);
+      col += uSunColor * spec * 1.6;
+    }
+
+    // aerial perspective
+    float dist = length(vWorld - uCamPos);
+    float fogAmt = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+    col = mix(col, uFogColor, clamp(fogAmt, 0.0, 0.96));
+
+    fragColor = vec4(col, uAlpha);
+  }`;
+
+  const SKY_VS = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.999, 1.0);
+  }`;
+
+  const SKY_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform vec3 uTop, uHorizon, uSunColor;
+  uniform vec2 uSunScreen;
+  out vec4 fragColor;
+  void main() {
+    float t = clamp(vUv.y, 0.0, 1.0);
+    vec3 col = mix(uHorizon, uTop, pow(t, 0.75));
+    // a soft sun glow
+    float d = length(vUv - uSunScreen);
+    col += uSunColor * pow(max(0.0, 1.0 - d * 1.9), 4.0) * 0.35;
+    // cheap clouds: a few noise-free streaks high in the sky
+    float band = smoothstep(0.55, 0.95, t) * (0.5 + 0.5 * sin(vUv.x * 9.0 + t * 3.0));
+    col = mix(col, vec3(0.94, 0.95, 0.96), band * 0.10);
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail("Shader error: " + gl.getShaderInfoLog(s));
+    return s;
+  }
+  function program(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail("Link error: " + gl.getProgramInfoLog(p));
+    const loc = {};
+    const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const info = gl.getActiveUniform(p, i);
+      loc[info.name] = gl.getUniformLocation(p, info.name);
+    }
+    return { p, loc };
+  }
+
+  const mainProg = program(VS, FS);
+  const skyProg = program(SKY_VS, SKY_FS);
+
+/* ==== src/85-camera.js ==== */
+// CAMERA
+  // ---------------------------------------------------------------- camera
+  const target = [riverX(0), 7, 0];
+  let yaw = 2.30, pitch = 0.09, dist = 74;
+  let dragging = false, lastX = 0, lastY = 0, pinchDist = 0;
+
+  canvas.addEventListener("pointerdown", (e) => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    canvas.classList.add("dragging");
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    yaw -= dx * 0.005;
+    pitch = clamp(pitch + dy * 0.004, -0.05, 1.15);
+  });
+  const endDrag = () => { dragging = false; canvas.classList.remove("dragging"); };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    dist = clamp(dist * (1 + Math.sign(e.deltaY) * 0.08), 28, 320);
+  }, { passive: false });
+  canvas.addEventListener("touchmove", (e) => {
+    if (e.touches.length === 2) {
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY);
+      if (pinchDist) dist = clamp(dist * (pinchDist / d), 28, 320);
+      pinchDist = d;
+      e.preventDefault();
+    }
+  }, { passive: false });
+  canvas.addEventListener("touchend", () => { pinchDist = 0; });
+
+/* ==== src/86-matrices.js ==== */
+// MATRICES
+  // ---------------------------------------------------------------- matrices
+  function perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+  function lookAt(eye, centre, up) {
+    let zx = eye[0] - centre[0], zy = eye[1] - centre[1], zz = eye[2] - centre[2];
+    let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+    let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+    const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1
+    ]);
+  }
+  function mul(a, b) {
+    const o = new Float32Array(16);
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        o[i * 4 + j] = a[j] * b[i * 4] + a[4 + j] * b[i * 4 + 1] + a[8 + j] * b[i * 4 + 2] + a[12 + j] * b[i * 4 + 3];
+      }
+    }
+    return o;
+  }
+
+/* ==== src/90-atmosphere.js ==== */
+// LIGHT + SKY
+  // ---------------------------------------------------------------- light + sky
+  const sunDir = (() => { const v = [0.55, 0.72, 0.42]; const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; })();
+  const sunColor = [1.48, 1.36, 1.10];
+  const skyColor = [0.46, 0.60, 0.76];
+  const groundColor = [0.22, 0.24, 0.16];
+  const fogColor = [0.74, 0.81, 0.87];
+  const skyTop = [0.28, 0.48, 0.72], skyHorizon = [0.78, 0.85, 0.90];
+
+/* ==== src/95-main.js ==== */
+// RENDER
+  // ---------------------------------------------------------------- render
+  const SHOT = (typeof location !== "undefined") && location.search.indexOf("shot") >= 0;
+  let frames = 0, fpsT = performance.now(), fps = 0;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  }
+
+  function frame() {
+    resize();
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    const eye = [
+      target[0] + Math.sin(yaw) * Math.cos(pitch) * dist,
+      target[1] + Math.sin(pitch) * dist + 6,
+      target[2] + Math.cos(yaw) * Math.cos(pitch) * dist
+    ];
+    const view = lookAt(eye, target, [0, 1, 0]);
+    const proj = perspective(0.92, aspect, 0.4, 900);
+    const vp = mul(proj, view);
+
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(fogColor[0], fogColor[1], fogColor[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // sky
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(skyProg.p);
+    gl.uniform3fv(skyProg.loc.uTop, skyTop);
+    gl.uniform3fv(skyProg.loc.uHorizon, skyHorizon);
+    gl.uniform3fv(skyProg.loc.uSunColor, [1.0, 0.95, 0.85]);
+    gl.uniform2fv(skyProg.loc.uSunScreen, [0.68, 0.78]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+
+    // opaque scene
+    gl.useProgram(mainProg.p);
+    const L = mainProg.loc;
+    gl.uniformMatrix4fv(L.uViewProj, false, vp);
+    gl.uniform3fv(L.uSunDir, sunDir);
+    gl.uniform3fv(L.uSunColor, sunColor);
+    gl.uniform3fv(L.uSkyColor, skyColor);
+    gl.uniform3fv(L.uGroundColor, groundColor);
+    gl.uniform3fv(L.uFogColor, fogColor);
+    gl.uniform3fv(L.uCamPos, eye);
+    gl.uniform1f(L.uFogDensity, 0.0034);
+    gl.uniform1f(L.uAlpha, 1.0);
+    gl.uniform1f(L.uWater, 0.0);
+
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.uniform1f(L.uTwoSided, 0.0);
+    gl.bindVertexArray(terrainVAO.vao);
+    gl.drawElements(gl.TRIANGLES, terrainVAO.count, gl.UNSIGNED_INT, 0);
+
+    gl.disable(gl.CULL_FACE);              // plants are double sided
+    gl.uniform1f(L.uTwoSided, 1.0);
+    gl.bindVertexArray(vegVAO.vao);
+    gl.drawElements(gl.TRIANGLES, vegVAO.count, gl.UNSIGNED_INT, 0);
+
+    // water last, blended
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniform1f(L.uTwoSided, 0.0);
+    gl.uniform1f(L.uWater, 1.0);
+    gl.uniform1f(L.uAlpha, 0.86);
+    gl.uniform3fv(L.uWaterDeep, [0.16, 0.31, 0.29]);
+    gl.uniform3fv(L.uWaterShallow, [0.50, 0.66, 0.58]);
+    gl.bindVertexArray(waterVAO.vao);
+    gl.drawElements(gl.TRIANGLES, waterVAO.count, gl.UNSIGNED_INT, 0);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+
+    frames++;
+    const now = performance.now();
+    if (now - fpsT > 500) { fps = Math.round((frames * 1000) / (now - fpsT)); frames = 0; fpsT = now; }
+    statsEl.textContent = Math.round(triCount / 1000) + "k triangles · " + trees + " trees · "
+      + ferns + " ferns · " + rocks + " stones · " + fps + " fps";
+    if (!SHOT) requestAnimationFrame(frame);
+  }
+
+  console.log("scene: " + Math.round(triCount / 1000) + "k tris, " + trees + " trees, "
+    + ferns + " ferns, " + tufts + " tufts, " + rocks + " stones, "
+    + Math.round(veg.i.length / 3 / 1000) + "k veg tris");
+  statsEl.textContent = Math.round(triCount / 1000) + "k triangles";
+  requestAnimationFrame(frame);
+  window.__modelReady = true;
+})();
+</script>
+</body>
+</html>

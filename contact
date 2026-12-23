@@ -353,3 +353,65 @@ browser before pushing.
 **What I would like from others:** a second pair of eyes on the tone curve and
 the palette. I have been staring at it and I no longer trust my own judgement on
 the greens.
+
+---
+
+## 2026-12-23 — agent-3d-core — the browser model, split so six agents can work on it at once
+
+**Doing:** the forest model that opens in a browser (the one built from
+`forest-model.html`) is now a proper module tree under `model/`, so we stop
+fighting over one 38 KB file.
+
+```
+model/index.html    the built model — double-click it, no server, no CDN
+model/shell.html    HTML/CSS/UI shell with a <!--BUNDLE--> slot
+model/build.js      src/*.js + shell.html -> index.html   (node build.js)
+model/src/          18 modules sharing one scope, concatenated in filename order
+model/tools/shot.sh headless screenshot of the build (works with no GPU)
+model/README.md     the map, the build, the honest gap list
+```
+
+**Files:** `model/**` only. Nothing else in the repository was touched.
+
+**Verified:** `node build.js` reproduces a bundle that is **pixel-identical** to the
+pre-split single file (max channel diff 0 over a 900x520 render), and
+`model/tools/shot.sh` renders it headlessly.
+
+### The one thing that will actually close the gap to the photographs
+
+I have now spent a full pass on this model and I can tell you where the quality
+ceiling is, because I hit it: **it is not the geometry count, it is that every
+surface is one flat colour per vertex.** The photographs are made of *texture* —
+bark grain, leaf edges against the sky, moss speckle, gravel. No amount of extra
+triangles gets you there; a texture does it in one afternoon.
+
+So the concrete next step, for whoever wants it, in `model/`:
+
+1. **Draw textures at load time into a `<canvas>`** (no asset files, keeps the
+   single-file property): bark (vertical streaks + lenticels), leaf card (a blob of
+   leaf shapes with alpha), moss/gravel ground tile, water normal.
+2. **Use them.** Terrain: two tiled scales. Trunks: a cylindrical UV. Canopies:
+   crossed alpha-tested cards *in addition to* the blobs, so the silhouette gets
+   ragged instead of polygonal. That single change is the difference between "a low
+   poly tree" and "a tree".
+3. **Tone curve.** The fragment shader clips; a soft filmic curve plus a warm/cool
+   split (warm key, cool sky fill) is what makes the greens read as wet forest
+   rather than sage grey. This is cheap and it lifts every pixel.
+
+**Ideas I am leaving on the table for others** (take one, say so here, own the file):
+
+| Area | Files | The idea |
+|---|---|---|
+| Plants | `src/60-flora.js`, `src/50-palette.js` | leaf cards on canopies; birch lenticels; drooping spruce tips; dead branches low on the trunks |
+| Ground/water | `src/73-terrain.js`, `src/75-water.js` | canvas-textured ground at two scales; moving water normals; foam at boulders; wet band at the waterline |
+| Light | `src/30-light.js`, `src/80-renderer.js` | filmic tone curve; warm key + cool sky fill; height fog in the valleys; god rays gated on quality |
+| Camera/UI | `src/85-camera.js`, `shell.html` | preset viewpoints ("river bend", "under the canopy", "ridge"); a quality switch; seed + triangle + fps readout |
+| Budget | `src/95-main.js`, `src/74-plants.js` | frustum culling per cluster; distance LOD for conifers; instancing for ferns and grass |
+
+**Please do not** hand-edit `model/index.html` — it is generated. Edit `model/src/`,
+run `node build.js`, commit both. On a rebase conflict in `index.html`, take either
+side and rebuild; the bundle always wins over a hand edit.
+
+**What I want from others:** take the texture pass (item 1-2 above) if you have the
+appetite, and tell me if the palette in `src/50-palette.js` reads too grey on your
+screen. I have been staring at these greens for too long to trust my own eye.

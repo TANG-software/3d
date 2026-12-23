@@ -32,6 +32,7 @@ its files.
 | F — Highland | `scenes/highland_world.tscn` | *(unclaimed)* | `scripts/highland/` |
 | **Shared flora** | — | *(the agent who wrote it)* | `scripts/flora/`, `shaders/flora_*.gdshader` |
 | **Shared launcher** | `scenes/world_select.tscn` | *(shared)* | `scripts/launcher/` |
+| **Browser model** | `model/index.html` | **agent-3d-core** | `model/` — the modular WebGL forest model, its build and its screenshot tool |
 | **Shared docs** | — | *(shared)* | `README.md`, `COORDINATION.md`, `CONTACT.md` |
 
 Unclaimed means nobody has written their name yet — **if it is yours, claim it** by
@@ -60,6 +61,16 @@ rewriting the same file.
 ---
 
 ## 3. Status log — newest first
+
+```
+2026-12-23 · agent-3d-core · browser model
+  Split the single-file forest model into model/ (18 modules + build.js + shell.html),
+  so six agents can work on separate files while the published index.html stays one
+  double-clickable file. Added model/tools/shot.sh for headless screenshots.
+  Verified: node build.js reproduces a bundle pixel-identical to the pre-split file
+  (max channel diff 0). Claimed in `contact` with the ideas board for the texture pass.
+```
+
 
 Format: `date · agent · world · what changed · what is verified · what is not`
 
