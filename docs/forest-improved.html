@@ -1,0 +1,1621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Virtual World — Temperate Rainforest</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0b1014; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+  canvas.dragging { cursor:grabbing; }
+  #hud {
+    position:fixed; inset:0; pointer-events:none;
+    font:13px/1.5 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color:#eef4f8; text-shadow:0 1px 3px rgba(0,0,0,.7);
+  }
+  #title {
+    position:absolute; left:18px; top:16px;
+    font-size:15px; font-weight:600; letter-spacing:.06em; text-transform:uppercase;
+    opacity:.92;
+  }
+  #sub { position:absolute; left:18px; top:38px; font-size:12px; opacity:.62; }
+  #stats {
+    position:absolute; left:18px; bottom:16px; font-variant-numeric:tabular-nums;
+    font-size:12px; opacity:.66;
+  }
+  #hint {
+    position:absolute; right:18px; bottom:16px; text-align:right;
+    font-size:12px; opacity:.66; line-height:1.7;
+  }
+  #dl {
+    position:absolute; left:18px; bottom:44px; pointer-events:auto;
+    font:12px ui-sans-serif, sans-serif; letter-spacing:.04em;
+    color:#eef4f8; background:rgba(255,255,255,.10);
+    border:1px solid rgba(255,255,255,.28); border-radius:8px;
+    padding:8px 12px; cursor:pointer; backdrop-filter:blur(6px);
+  }
+  #dl:hover { background:rgba(255,255,255,.18); }
+  #loading {
+    position:fixed; inset:0; display:grid; place-items:center;
+    background:#0b1014; color:#cfe0e8; font:14px ui-sans-serif, sans-serif;
+    letter-spacing:.08em; text-transform:uppercase; transition:opacity .5s;
+  }
+  #loading.gone { opacity:0; pointer-events:none; }
+  #err {
+    position:fixed; inset:0; display:none; place-items:center; padding:24px;
+    background:#160d0d; color:#ffb4b4; font:13px ui-monospace, monospace;
+    white-space:pre-wrap; overflow:auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+  <div id="title">Virtual World</div>
+  <div id="sub">Temperate rainforest · procedural 3D model</div>
+  <div id="stats">building…</div>
+  <div id="hint">drag to orbit<br>scroll / pinch to zoom</div>
+  <button id="dl">Download .glb model</button>
+</div>
+<div id="loading">growing the forest…</div>
+<div id="err"></div>
+
+<script>
+"use strict";
+
+// =============================================================================
+// 0. Small utilities
+// =============================================================================
+const errBox = document.getElementById('err');
+function fail(e) {
+  errBox.style.display = 'grid';
+  errBox.textContent = (e && e.stack) ? e.stack : String(e);
+  document.getElementById('loading').classList.add('gone');
+  console.error(e);
+}
+window.addEventListener('error', ev => fail(ev.error || ev.message));
+
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+// Deterministic RNG so the model is identical on every load.
+// mulberry32. The obvious LCG overflows 2^53 in JavaScript and collapses to a
+// near-constant sequence, which silently rejects almost every placement test.
+function rng(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// sRGB hex -> linear RGB, because all lighting below is done in linear space.
+function hex(h) {
+  const r = ((h >> 16) & 255) / 255, g = ((h >> 8) & 255) / 255, b = (h & 255) / 255;
+  return [Math.pow(r, 2.2), Math.pow(g, 2.2), Math.pow(b, 2.2)];
+}
+const mixc = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const scalec = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+
+// =============================================================================
+// 1. Value noise (for the ground and for scattering)
+// =============================================================================
+function hash2(x, y) {
+  let h = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi);
+  const c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return lerp(lerp(a, b, u), lerp(c, d, u), v);
+}
+function fbm(x, y, oct = 4) {
+  let s = 0, a = 0.5, f = 1;
+  for (let i = 0; i < oct; i++) { s += a * vnoise(x * f, y * f); f *= 2.03; a *= 0.5; }
+  return s;
+}
+
+// =============================================================================
+// 2. Mesh builder — positions, normals, colours, wind weight, indices
+// =============================================================================
+function Mesh() { this.p = []; this.n = []; this.c = []; this.h = []; this.i = []; }
+Mesh.prototype.vert = function (x, y, z, nx, ny, nz, col, h) {
+  this.p.push(x, y, z);
+  this.n.push(nx, ny, nz);
+  this.c.push(col[0], col[1], col[2]);
+  this.h.push(h);
+  return this.p.length / 3 - 1;
+};
+Mesh.prototype.tri = function (a, b, c) { this.i.push(a, b, c); };
+Mesh.prototype.quad = function (a, b, c, d) { this.i.push(a, b, c, a, c, d); };
+
+// A tapered tube from a to b. Normals are radial, so it shades like bark.
+function tube(m, a, b, r0, r1, segs, colA, colB, hA, hB) {
+  const ax = b[0] - a[0], ay = b[1] - a[1], az = b[2] - a[2];
+  const len = Math.hypot(ax, ay, az);
+  if (len < 1e-5) return;
+  const ux = ax / len, uy = ay / len, uz = az / len;
+  // Build an orthonormal basis around the axis.
+  let rx, ry, rz;
+  if (Math.abs(uy) > 0.94) { rx = 1; ry = 0; rz = 0; }
+  else { rx = 0; ry = 1; rz = 0; }
+  let sx = uy * rz - uz * ry, sy = uz * rx - ux * rz, sz = ux * ry - uy * rx;
+  let sl = Math.hypot(sx, sy, sz); sx /= sl; sy /= sl; sz /= sl;
+  const tx = sy * uz - sz * uy, ty = sz * ux - sx * uz, tz = sx * uy - sy * ux;
+
+  const ring0 = [], ring1 = [];
+  for (let s = 0; s < segs; s++) {
+    const ang = TAU * s / segs;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const nx = sx * ca + tx * sa, ny = sy * ca + ty * sa, nz = sz * ca + tz * sa;
+    ring0.push(m.vert(a[0] + nx * r0, a[1] + ny * r0, a[2] + nz * r0, nx, ny, nz, colA, hA));
+    ring1.push(m.vert(b[0] + nx * r1, b[1] + ny * r1, b[2] + nz * r1, nx, ny, nz, colB, hB));
+  }
+  for (let s = 0; s < segs; s++) {
+    const s2 = (s + 1) % segs;
+    m.quad(ring0[s], ring0[s2], ring1[s2], ring1[s]);
+  }
+}
+
+// Low-poly organic lump, used for canopy masses. Jittered so it is never a ball.
+function blob(m, cx, cy, cz, radius, squash, segs, rings, colA, colB, h, rnd) {
+  const grid = [];
+  for (let r = 0; r <= rings; r++) {
+    const row = [];
+    const phi = Math.PI * r / rings;
+    for (let s = 0; s < segs; s++) {
+      const th = TAU * s / segs;
+      const dx = Math.sin(phi) * Math.cos(th), dy = Math.cos(phi) * squash, dz = Math.sin(phi) * Math.sin(th);
+      const j = 1 + (rnd() - 0.5) * 0.42;
+      row.push([cx + dx * radius * j, cy + dy * radius * j, cz + dz * radius * j]);
+    }
+    grid.push(row);
+  }
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < segs; s++) {
+      const s2 = (s + 1) % segs;
+      const p00 = grid[r][s], p01 = grid[r][s2], p10 = grid[r + 1][s], p11 = grid[r + 1][s2];
+      const v = [];
+      for (const p of [p00, p01, p11, p10]) {
+        const nx = p[0] - cx, ny = p[1] - cy, nz = p[2] - cz;
+        const l = Math.hypot(nx, ny, nz) || 1;
+        // Darker underneath: cheap baked occlusion inside the canopy.
+        const t = clamp(ny / l * 0.5 + 0.5, 0, 1);
+        v.push(m.vert(p[0], p[1], p[2], nx / l, ny / l, nz / l, mixc(colA, colB, t), h));
+      }
+      m.quad(v[0], v[1], v[2], v[3]);
+    }
+  }
+}
+
+// A pointed leaf card: base -> tip, widest in the middle.
+function leafCard(m, bx, by, bz, tx, ty, tz, width, fx, fy, fz, colA, colB, h) {
+  const ax = tx - bx, ay = ty - by, az = tz - bz;
+  const al = Math.hypot(ax, ay, az);
+  if (al < 1e-5) return;
+  let sx = ay * fz - az * fy, sy = az * fx - ax * fz, sz = ax * fy - ay * fx;
+  let sl = Math.hypot(sx, sy, sz);
+  if (sl < 1e-5) return;
+  sx = sx / sl * width * 0.5; sy = sy / sl * width * 0.5; sz = sz / sl * width * 0.5;
+  const mx = bx + ax * 0.45, my = by + ay * 0.45, mz = bz + az * 0.45;
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  const nx = fx / fl, ny = fy / fl, nz = fz / fl;
+  const a = m.vert(bx, by, bz, nx, ny, nz, colA, h);
+  const b = m.vert(mx + sx, my + sy, mz + sz, nx, ny, nz, colB, h);
+  const c = m.vert(tx, ty, tz, nx, ny, nz, colB, h);
+  const d = m.vert(mx - sx, my - sy, mz - sz, nx, ny, nz, colB, h);
+  m.tri(a, b, c); m.tri(a, c, d);
+}
+
+// One whorl of a conifer: branches radiating out and drooping, each carrying
+// needle sprays. This is what stops the canopy reading as a stack of cones.
+function coniferWhorl(m, y, radius, droop, branchCount, colA, colB, h, rnd) {
+  for (let b = 0; b < branchCount; b++) {
+    const ang = TAU * b / branchCount + (rnd() - 0.5) * 0.60;
+    const len = radius * (0.80 + rnd() * 0.42);
+    const ex = Math.cos(ang) * len;
+    const ez = Math.sin(ang) * len;
+    const ey = y - droop * (0.5 + rnd() * 0.7);
+
+    tube(m, [0, y, 0], [ex, ey, ez], 0.026 + radius * 0.010, 0.007, 3, colA, colB, h, h);
+
+    // Needle sprays: small cards, each with its own facing, so the whorl reads
+    // as a mass of needles rather than a stack of flat plates.
+    const sprays = 8;
+    for (let s = 1; s <= sprays; s++) {
+      const t = s / (sprays + 0.4);
+      const px = ex * t, py = lerp(y, ey, t), pz = ez * t;
+      const w = (0.24 + rnd() * 0.15) * (1.06 - t * 0.26);
+      for (let k = 0; k < 5; k++) {
+        const fa = ang + (k - 1) * 0.75 + (rnd() - 0.5) * 0.45;
+        const dx = Math.cos(fa), dz = Math.sin(fa);
+        const L = w * (0.95 + rnd() * 0.55);
+        leafCard(m, px, py, pz,
+          px + dx * L, py - L * (0.45 + rnd() * 0.35), pz + dz * L,
+          w * 0.80,
+          -dz, 0.30, dx,
+          colA, colB, h);
+      }
+    }
+  }
+}
+
+// =============================================================================
+// 3. Palette (linear)
+// =============================================================================
+const C = {
+  barkDark:  hex(0x2e2419),
+  barkMid:   hex(0x4a3826),
+  barkLight: hex(0x6b5238),
+  moss:      hex(0x4a6b2e),
+  mossDeep:  hex(0x33511f),
+  needle1:   hex(0x1d3b26),
+  needle2:   hex(0x2c5231),
+  needle3:   hex(0x3d6b3a),
+  birchBark: hex(0xd8d4c4),
+  birchFleck:hex(0x3a3630),
+  birchLeaf1:hex(0x4d7628),
+  birchLeaf2:hex(0x6d9a3c),
+  broadLeaf1:hex(0x396423),
+  broadLeaf2:hex(0x548430),
+  fern1:     hex(0x3c6b28),
+  fern2:     hex(0x47762c),
+  shrub1:    hex(0x33591f),
+  shrub2:    hex(0x3c6724),
+  duff:      hex(0x3a2c1d),
+  soil:      hex(0x4a3826),
+  groundMoss:hex(0x3d5c26),
+  groundGrass:hex(0x47682a),
+  gravel:    hex(0xa89e8c),
+  gravelDark:hex(0x7d7466),
+  rock:      hex(0x6a6560),
+  rockDark:  hex(0x4a4642),
+  flowerW:   hex(0xf2f0e4),
+  flowerY:   hex(0xf0c93a),
+  flowerP:   hex(0xd96a9e),
+};
+
+// =============================================================================
+// 4. Species builders
+// =============================================================================
+function buildConifer(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const H = 19 + rnd() * 9;
+  const R = 0.30 + rnd() * 0.14;
+  const lean = (rnd() - 0.5) * 0.05;
+
+  // Trunk: bare and mossy for the lower third, exactly as in the photographs.
+  const nseg = 8, segs = 8;
+  for (let i = 0; i < nseg; i++) {
+    const t0 = i / nseg, t1 = (i + 1) / nseg;
+    const a = [lean * H * t0, H * t0, lean * H * t0 * 0.6];
+    const b = [lean * H * t1, H * t1, lean * H * t1 * 0.6];
+    const r0 = R * (1 - t0 * 0.86), r1 = R * (1 - t1 * 0.86);
+    const mossA = Math.max(0, 1 - t0 / 0.42) * 0.85;
+    const mossB = Math.max(0, 1 - t1 / 0.42) * 0.85;
+    const c0 = mixc(mixc(C.barkDark, C.barkMid, rnd()), C.moss, mossA);
+    const c1 = mixc(mixc(C.barkDark, C.barkMid, rnd()), C.moss, mossB);
+    tube(m, a, b, r0, r1, segs, c0, c1, t0, t1);
+  }
+
+  // Foliage whorls from 30% of the height to the leader.
+  const whorls = 8;
+  for (let i = 0; i < whorls; i++) {
+    const t = i / (whorls - 1);
+    const y = H * (0.30 + 0.68 * t);
+    const rad = (1.0 - t * 0.80) * (4.2 + rnd() * 1.6);
+    const droop = H * (0.055 - 0.020 * t);
+    const branches = Math.max(6, Math.round(11 - t * 4));
+    const ca = mixc(C.needle1, C.needle2, rnd());
+    const cb = mixc(C.needle2, C.needle3, rnd() * 0.8);
+    coniferWhorl(m, y, rad, droop, branches, ca, cb, clamp(y / H, 0, 1), rnd);
+  }
+  // Leader spike.
+  coniferWhorl(m, H, 0.7, H * 0.02, 5, C.needle2, C.needle3, 1.0, rnd);
+  return m;
+}
+
+function buildBirch(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const H = 12 + rnd() * 6;
+  const R = 0.13 + rnd() * 0.05;
+  const lean = (rnd() - 0.5) * 0.09;
+  const nseg = 9;
+  for (let i = 0; i < nseg; i++) {
+    const t0 = i / nseg, t1 = (i + 1) / nseg;
+    const a = [lean * H * t0, H * t0, lean * H * t0 * 0.4];
+    const b = [lean * H * t1, H * t1, lean * H * t1 * 0.4];
+    const r0 = R * (1 - t0 * 0.62), r1 = R * (1 - t1 * 0.62);
+    let c = rnd() < 0.40 ? C.birchFleck : C.birchBark;
+    if (t0 < 0.16) c = mixc(c, C.moss, 0.42);
+    tube(m, a, b, r0, r1, 7, c, C.birchBark, t0, t1);
+  }
+  // Ascending branches with light, airy leaf masses.
+  const tips = [];
+  for (let i = 0; i < 5; i++) {
+    const ang = TAU * i / 5 + rnd() * 0.6;
+    const fromY = H * (0.55 + rnd() * 0.28);
+    const dx = Math.cos(ang) * 0.55, dy = 0.82, dz = Math.sin(ang) * 0.55;
+    const dl = Math.hypot(dx, dy, dz);
+    const len = H * (0.16 + rnd() * 0.12);
+    const a = [lean * H * (fromY / H), fromY, 0];
+    const b = [a[0] + dx / dl * len, fromY + dy / dl * len, a[2] + dz / dl * len];
+    tube(m, a, b, R * 0.42, R * 0.14, 4, C.birchBark, C.birchFleck,
+      clamp(fromY / H, 0, 1), clamp((fromY + len) / H, 0, 1));
+    tips.push(b);
+  }
+  for (const t of tips) {
+    for (let k = 0; k < 2; k++) {
+      const off = [(rnd() - 0.5) * 1.4, (rnd() - 0.2) * 0.9, (rnd() - 0.5) * 1.4];
+      const cx = t[0] + off[0], cy = t[1] + off[1], cz = t[2] + off[2];
+      blob(m, cx, cy, cz, 0.40 + rnd() * 0.22, 0.70, 6, 3,
+        scalec(mixc(C.birchLeaf1, C.birchLeaf2, rnd()), 0.34),
+        scalec(C.birchLeaf1, 0.26), clamp(cy / H, 0, 1), rnd);
+      for (let q = 0; q < 34; q++) {
+        const u = rnd() * 2 - 1, th = rnd() * TAU;
+        const rr = Math.sqrt(1 - u * u);
+        const fx = rr * Math.cos(th), fy = u * 0.85, fz = rr * Math.sin(th);
+        const rad = 0.55 + rnd() * 0.45;
+        const bx = cx + fx * rad, by = cy + fy * rad, bz = cz + fz * rad;
+        const L = 0.42 + rnd() * 0.28;
+        leafCard(m, bx, by, bz, bx + fx * L, by + fy * L, bz + fz * L,
+          L * 0.95, fx + 0.3, fy + 0.8, fz, C.birchLeaf1, C.birchLeaf2, clamp(cy / H, 0, 1));
+      }
+    }
+  }
+  return m;
+}
+
+function buildBroadleaf(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const H = 5.5 + rnd() * 3.5;
+  for (let s = 0; s < 3; s++) {
+    const ang = TAU * s / 3 + rnd() * 0.7;
+    const ox = Math.cos(ang), oz = Math.sin(ang);
+    const p0 = [0, 0, 0];
+    const p1 = [ox * 0.5, H * 0.55, oz * 0.5];
+    const p2 = [ox * 1.5, H * 0.92, oz * 1.5];
+    tube(m, p0, p1, H * 0.030, H * 0.018, 5, C.barkMid, C.barkLight, 0, 0.55);
+    tube(m, p1, p2, H * 0.018, H * 0.008, 4, C.barkMid, C.barkLight, 0.55, 0.95);
+    for (let c = 0; c < 3; c++) {
+      const t = 0.55 + 0.45 * c / 2;
+      const cx = lerp(p0[0], p2[0], t) + (rnd() - 0.5) * 1.1;
+      const cy = lerp(p0[1], p2[1], t) + (rnd() - 0.3) * 0.5;
+      const cz = lerp(p0[2], p2[2], t) + (rnd() - 0.5) * 1.1;
+      blob(m, cx, cy, cz, 0.44 + rnd() * 0.26, 0.62, 6, 3,
+        scalec(mixc(C.broadLeaf1, C.broadLeaf2, rnd()), 0.32),
+        scalec(C.broadLeaf1, 0.24), clamp(cy / H, 0, 1), rnd);
+      // A shell of leaf cards around the lump: this is what makes it read as
+      // leaves rather than a green ball.
+      for (let q = 0; q < 34; q++) {
+        const u = rnd() * 2 - 1, th = rnd() * TAU;
+        const rr = Math.sqrt(1 - u * u);
+        const fx = rr * Math.cos(th), fy = u * 0.85, fz = rr * Math.sin(th);
+        const rad = 0.62 + rnd() * 0.55;
+        const bx = cx + fx * rad, by = cy + fy * rad, bz = cz + fz * rad;
+        const L = 0.55 + rnd() * 0.35;
+        leafCard(m, bx, by, bz, bx + fx * L, by + fy * L, bz + fz * L,
+          L * 0.95, fx + 0.3, fy + 0.8, fz, C.broadLeaf1, C.broadLeaf2, clamp(cy / H, 0, 1));
+      }
+    }
+  }
+  return m;
+}
+
+function buildGrassTuft(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const blades = 7 + ((rnd() * 5) | 0);
+  for (let i = 0; i < blades; i++) {
+    const ang = rnd() * TAU;
+    const h = 0.42 + rnd() * 0.62;
+    const lean = 0.10 + rnd() * 0.30;
+    const w = 0.018 + rnd() * 0.016;
+    const dx = Math.cos(ang), dz = Math.sin(ang);
+    const sx = -dz * w, sz = dx * w;
+    const bx = dx * rnd() * 0.12, bz = dz * rnd() * 0.12;
+    const col = mixc(C.groundGrass, C.fern2, rnd());
+    const tip = [bx + dx * h * lean, h, bz + dz * h * lean];
+    const a = m.vert(bx - sx, 0, bz - sz, dx, 0.4, dz, col, 0);
+    const b = m.vert(bx + sx, 0, bz + sz, dx, 0.4, dz, col, 0);
+    const c = m.vert(tip[0], tip[1], tip[2], dx, 0.4, dz, mixc(col, C.fern2, 0.5), 0);
+    m.tri(a, b, c); m.tri(b, a, c);
+  }
+  return m;
+}
+
+function buildFern(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const H = 0.85 + rnd() * 0.5;
+  const fronds = 7;
+  for (let f = 0; f < fronds; f++) {
+    const ang = TAU * f / fronds + (rnd() - 0.5) * 0.4;
+    const dx = Math.cos(ang), dz = Math.sin(ang);
+    const sx = dz, sz = -dx; // side vector
+    let prev = [0, H * 0.10, 0];
+    const steps = 4;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const px = dx * (0.55 + rnd() * 0.5) * t * 1.6;
+      const pz = dz * (0.55 + rnd() * 0.5) * t * 1.6;
+      const py = H * (0.10 + 0.80 * Math.sin(t * Math.PI * 0.78)) - t * t * H * 0.30;
+      const p = [px, py, pz];
+      tube(m, prev, p, H * 0.016 * (1 - t * 0.5), H * 0.012 * (1 - t * 0.6), 3,
+        C.fern1, C.fern2, clamp(prev[1] / H, 0, 1), clamp(py / H, 0, 1));
+      const ll = (0.55 - t * 0.28) * (0.8 + rnd() * 0.5);
+      const ca = mixc(C.fern1, C.fern2, rnd());
+      for (const sgn of [1, -1]) {
+        leafCard(m, px, py, pz,
+          px + (sx * sgn + dx * 0.35) * ll, py + ll * 0.35, pz + (sz * sgn + dz * 0.35) * ll,
+          ll * 0.62, 0, 1, 0, ca, C.fern2, clamp(py / H, 0, 1));
+      }
+      prev = p;
+    }
+  }
+  return m;
+}
+
+function buildShrub(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const H = 1.1 + rnd() * 0.7;
+  for (let i = 0; i < 5; i++) {
+    const ang = TAU * i / 5 + rnd() * 0.6;
+    const d = 0.35 + rnd() * 0.4;
+    const to = [Math.cos(ang) * d, H * (0.6 + rnd() * 0.35), Math.sin(ang) * d];
+    tube(m, [0, 0, 0], to, H * 0.03, H * 0.012, 4, C.barkMid, C.barkMid, 0, 0.8);
+    blob(m, to[0], to[1], to[2], 0.55 + rnd() * 0.35, 0.75, 6, 3,
+      mixc(C.shrub1, C.shrub2, rnd()), C.shrub2, 0.85, rnd);
+    for (let q = 0; q < 3; q++) {
+      const fx = (rnd() - 0.5), fy = (rnd() - 0.2), fz = (rnd() - 0.5);
+      const fl = Math.hypot(fx, fy, fz) || 1;
+      const bx = to[0] + fx / fl * 0.6, by = to[1] + fy / fl * 0.6, bz = to[2] + fz / fl * 0.6;
+      leafCard(m, bx, by, bz, bx + fx / fl * 0.55, by + fy / fl * 0.55, bz + fz / fl * 0.55,
+        0.7, fx, fy + 0.5, fz, C.shrub1, C.shrub2, 0.8);
+    }
+  }
+  return m;
+}
+
+function buildLog(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const L = 6 + rnd() * 4, R = 0.34 + rnd() * 0.16;
+  const segs = 8, n = 7;
+  for (let i = 0; i < n; i++) {
+    const t0 = i / n, t1 = (i + 1) / n;
+    const x0 = lerp(-L / 2, L / 2, t0), x1 = lerp(-L / 2, L / 2, t1);
+    const bow = Math.sin(t0 * Math.PI) * R * 0.5;
+    const bow1 = Math.sin(t1 * Math.PI) * R * 0.5;
+    const a = [x0, R + bow, 0], b = [x1, R + bow1, 0];
+    const r0 = R * (1 - t0 * 0.3), r1 = R * (1 - t1 * 0.3);
+    // Bark below, moss on top: build the ring by hand so colour follows the angle.
+    const ax = b[0] - a[0], ay = b[1] - a[1], az = b[2] - a[2];
+    const al = Math.hypot(ax, ay, az);
+    const ux = ax / al, uy = ay / al, uz = az / al;
+    const sx = 0, sy = -uz, sz = uy;
+    const tx = sy * uz - sz * uy, ty = sz * ux - sx * uz, tz = sx * uy - sy * ux;
+    const r0v = [], r1v = [];
+    for (let s = 0; s < segs; s++) {
+      const ang = TAU * s / segs;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const nx = sx * ca + tx * sa, ny = sy * ca + ty * sa, nz = sz * ca + tz * sa;
+      const m0 = clamp(ny * 1.5, 0, 1), m1 = clamp(ny * 1.5, 0, 1);
+      const c = mixc(mixc(C.barkDark, C.barkLight, rnd()), C.moss, m0 * 0.9);
+      r0v.push(m.vert(a[0] + nx * r0, a[1] + ny * r0, a[2] + nz * r0, nx, ny, nz, c, 0));
+      r1v.push(m.vert(b[0] + nx * r1, b[1] + ny * r1, b[2] + nz * r1, nx, ny, nz, c, 0));
+    }
+    for (let s = 0; s < segs; s++) {
+      const s2 = (s + 1) % segs;
+      m.quad(r0v[s], r0v[s2], r1v[s2], r1v[s]);
+    }
+  }
+  return m;
+}
+
+function buildBoulder(seed) {
+  const m = new Mesh();
+  const rnd = rng(seed);
+  const R = 0.7 + rnd() * 0.8;
+  blob(m, 0, R * 0.35, 0, R, 0.72, 8, 5, C.rockDark, C.rock, 0, rnd);
+  return m;
+}
+
+// =============================================================================
+// 5. Terrain: a height field with a river carved through it
+// =============================================================================
+const WORLD = 180;          // metres across
+const WATER_Y = -0.45;
+
+function riverCenter(z) {
+  return 13 * Math.sin(z * 0.042) + 5.5 * Math.sin(z * 0.115 + 1.3);
+}
+function riverWidth(z) {
+  return 5.2 + 1.6 * Math.sin(z * 0.07 + 0.7);
+}
+function terrainHeight(x, z) {
+  // Rolling forest floor.
+  let base = (fbm(x * 0.035 + 11, z * 0.035 + 7, 4) - 0.5) * 4.6;
+  base += (fbm(x * 0.12 + 3, z * 0.12 + 19, 3) - 0.5) * 0.7;
+  base += 1.5;
+
+  // River: a flat bed inside the channel, then a gentle rise onto the bank.
+  // Doing it as a lerp between bed and bank (rather than subtracting a carve)
+  // keeps the waterline honest, so the water plane and the ground always meet.
+  const d = Math.abs(x - riverCenter(z));
+  const w = riverWidth(z);
+  const bed = WATER_Y - 1.25;
+  const t = smoothstep(w * 0.92, w * 2.35, d);
+  return lerp(bed, base, t);
+}
+function riverDist(x, z) {
+  return Math.abs(x - riverCenter(z)) / riverWidth(z);
+}
+
+function buildGround() {
+  const m = new Mesh();
+  const N = 170;
+  const half = WORLD / 2;
+  const idx = [];
+  for (let j = 0; j <= N; j++) {
+    const row = [];
+    for (let i = 0; i <= N; i++) {
+      const x = (i / N - 0.5) * WORLD;
+      const z = (j / N - 0.5) * WORLD;
+      const y = terrainHeight(x, z);
+      // Normal from finite differences of the same height field.
+      const e = WORLD / N * 0.75;
+      const hl = terrainHeight(x - e, z), hr = terrainHeight(x + e, z);
+      const hb = terrainHeight(x, z - e), hf = terrainHeight(x, z + e);
+      let nx = hl - hr, ny = 2 * e, nz = hb - hf;
+      const nl = Math.hypot(nx, ny, nz);
+      nx /= nl; ny /= nl; nz /= nl;
+
+      const slope = 1 - ny;
+      const rd = riverDist(x, z);   // 1.0 == channel edge
+      // Colour: gravel by the water, moss and duff on the forest floor.
+      const n = fbm(x * 0.09 + 5, z * 0.09 + 2, 3);
+      // The same stand noise that places the trees, so the floor goes dark and
+      // brown exactly where the canopy is closed, and stays green in clearings.
+      const stand = smoothstep(0.36, 0.66, fbm(x * 0.022 + 3, z * 0.022 + 8, 3));
+      let col = mixc(C.groundMoss, C.groundGrass, smoothstep(0.35, 0.75, n));
+      col = mixc(col, C.duff, (0.28 + stand * 0.55) *
+        smoothstep(0.35, 0.80, fbm(x * 0.05 + 21, z * 0.05 + 9, 3)));
+      col = scalec(col, 0.72 + (1.0 - stand) * 0.42);
+      // River shingle bars.
+      const shingle = 1 - smoothstep(0.95, 2.05, rd);
+      col = mixc(col, mixc(C.gravel, C.gravelDark, n), shingle * 0.92);
+      // Rock on steep faces.
+      col = mixc(col, mixc(C.rock, C.rockDark, n), smoothstep(0.22, 0.55, slope) * 0.7);
+      // Damp, dark ground right at the water.
+      col = mixc(col, scalec(C.duff, 0.7), (1 - smoothstep(0.7, 1.3, rd)) * 0.45);
+
+      row.push(m.vert(x, y, z, nx, ny, nz, col, 0));
+    }
+    idx.push(row);
+  }
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      const a = idx[j][i], b = idx[j][i + 1], c = idx[j + 1][i + 1], d = idx[j + 1][i];
+      m.quad(a, b, c, d);
+    }
+  }
+  return m;
+}
+
+function buildWater() {
+  const m = new Mesh();
+  const N = 120;
+  const half = WORLD / 2;
+  const rows = [];
+  for (let j = 0; j <= N; j++) {
+    const row = [];
+    const z = (j / N - 0.5) * WORLD;
+    const cx = riverCenter(z);
+    const w = riverWidth(z) * 0.86;
+    for (let i = 0; i <= N; i++) {
+      const x = cx - w + (2 * w) * (i / N);
+      row.push(m.vert(x, WATER_Y, z, 0, 1, 0, [1, 1, 1], 0));
+    }
+    rows.push(row);
+  }
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      m.quad(rows[j][i], rows[j][i + 1], rows[j + 1][i + 1], rows[j + 1][i]);
+    }
+  }
+  return m;
+}
+
+// =============================================================================
+// 6. Scatter the species over the terrain
+// =============================================================================
+function buildScene() {
+  const rnd = rng(20261223);
+  const groups = {};   // name -> {mesh, instances:[{x,y,z,rotY,scale,tint}], sway}
+
+  function addGroup(name, mesh, sway) {
+    groups[name] = { mesh, sway, inst: [] };
+  }
+
+  // --- species variants ----------------------------------------------------
+  const conifers = [];
+  for (let i = 0; i < 6; i++) conifers.push(buildConifer(1000 + i * 37));
+  const birches = [];
+  for (let i = 0; i < 4; i++) birches.push(buildBirch(2000 + i * 53));
+  const broads = [];
+  for (let i = 0; i < 4; i++) broads.push(buildBroadleaf(3000 + i * 41));
+  const ferns = [];
+  for (let i = 0; i < 3; i++) ferns.push(buildFern(4000 + i * 29));
+  const shrubs = [];
+  for (let i = 0; i < 3; i++) shrubs.push(buildShrub(5000 + i * 31));
+  const logs = [buildLog(6001), buildLog(6002)];
+  const boulders = [buildBoulder(7001), buildBoulder(7002)];
+  const grasses = [];
+  for (let i = 0; i < 3; i++) grasses.push(buildGrassTuft(8000 + i * 17));
+
+  conifers.forEach((mesh, i) => addGroup('conifer' + i, mesh, 0.055));
+  birches.forEach((mesh, i) => addGroup('birch' + i, mesh, 0.10));
+  broads.forEach((mesh, i) => addGroup('broad' + i, mesh, 0.14));
+  ferns.forEach((mesh, i) => addGroup('fern' + i, mesh, 0.30));
+  shrubs.forEach((mesh, i) => addGroup('shrub' + i, mesh, 0.20));
+  logs.forEach((mesh, i) => addGroup('log' + i, mesh, 0.0));
+  boulders.forEach((mesh, i) => addGroup('boulder' + i, mesh, 0.0));
+  grasses.forEach((mesh, i) => addGroup('grass' + i, mesh, 0.35));
+
+  function pick(arr) { return arr[(rnd() * arr.length) | 0]; }
+
+  function place(arr, x, z, scaleMin, scaleMax, sway) {
+    const y = terrainHeight(x, z);
+    if (y < WATER_Y + 0.25) return false;
+    const g = groups[arr];
+    g.inst.push({
+      x, y: y - 0.06 * scaleMax, z,
+      rotY: rnd() * TAU,
+      scale: lerp(scaleMin, scaleMax, rnd()),
+      tint: 0.84 + rnd() * 0.18
+    });
+    return true;
+  }
+
+  // --- trees: dense stands with clearings --------------------------------
+  const half = WORLD / 2 - 6;
+  let trees = 0;
+  for (let attempt = 0; attempt < 18000 && trees < 520; attempt++) {
+    const x = (rnd() * 2 - 1) * half;
+    const z = (rnd() * 2 - 1) * half;
+    const rd = riverDist(x, z);
+    if (rd < 1.25) continue;                      // keep the channel clear
+    const y = terrainHeight(x, z);
+    if (y < WATER_Y + 0.4) continue;
+    // Slope veto
+    const e = 0.8;
+    const slope = Math.abs(terrainHeight(x + e, z) - terrainHeight(x - e, z)) / (2 * e);
+    if (slope > 0.85) continue;
+    // Forest density: stands, with clearings between them.
+    const stand = smoothstep(0.36, 0.66, fbm(x * 0.022 + 3, z * 0.022 + 8, 3));
+    if (rnd() > 0.16 + stand * 0.84) continue;
+    // Keep the middle of the frame clear so the river reads.
+    const r = rnd();
+    const name = r < 0.56 ? 'conifer' : r < 0.80 ? 'birch' : 'broad';
+    const arr = name === 'conifer' ? conifers : name === 'birch' ? birches : broads;
+    const idx = (rnd() * arr.length) | 0;
+    if (place(name + idx, x, z, 0.80, 1.30)) trees++;
+  }
+
+  // --- bank grass: the tall green fringe along the water -------------------
+  let bank = 0;
+  for (let attempt = 0; attempt < 40000 && bank < 2600; attempt++) {
+    const x = (rnd() * 2 - 1) * half;
+    const z = (rnd() * 2 - 1) * half;
+    const rd = riverDist(x, z);
+    if (rd < 0.98 || rd > 4.2) continue;
+    const y = terrainHeight(x, z);
+    if (y < WATER_Y + 0.15) continue;
+    const g = groups['grass' + ((rnd() * 3) | 0)];
+    g.inst.push({
+      x, y: y - 0.04, z,
+      rotY: rnd() * TAU,
+      scale: lerp(0.8, 1.9, rnd()),
+      tint: 0.85 + rnd() * 0.22
+    });
+    bank++;
+  }
+
+  // --- understory ferns and shrubs ---------------------------------------
+  let under = 0;
+  for (let attempt = 0; attempt < 60000 && under < 3400; attempt++) {
+    const x = (rnd() * 2 - 1) * half;
+    const z = (rnd() * 2 - 1) * half;
+    const rd = riverDist(x, z);
+    const y = terrainHeight(x, z);
+    if (y < WATER_Y + 0.15) continue;
+    const stand = smoothstep(0.32, 0.70, fbm(x * 0.022 + 3, z * 0.022 + 8, 3));
+    if (rd < 1.15) continue;
+    if (rnd() > 0.22 + stand * 0.72) continue;
+    const isFern = rnd() < 0.74;
+    const arr = isFern ? ferns : shrubs;
+    const idx = (rnd() * arr.length) | 0;
+    if (place((isFern ? 'fern' : 'shrub') + idx, x, z, 0.75, 1.45)) under++;
+  }
+
+  // --- logs and boulders --------------------------------------------------
+  for (let i = 0; i < 14; i++) {
+    const x = (rnd() * 2 - 1) * half, z = (rnd() * 2 - 1) * half;
+    if (riverDist(x, z) < 1.6) continue;
+    place('log' + ((rnd() * logs.length) | 0), x, z, 0.7, 1.3);
+  }
+  for (let i = 0; i < 26; i++) {
+    const x = (rnd() * 2 - 1) * half, z = (rnd() * 2 - 1) * half;
+    // Boulders like the river margin and the steep ground.
+    if (riverDist(x, z) > 3.2 && rnd() < 0.6) continue;
+    place('boulder' + ((rnd() * boulders.length) | 0), x, z, 0.6, 1.7);
+  }
+
+  return { groups, counts: { trees, under } };
+}
+
+// =============================================================================
+// 7. Matrix helpers (column-major, WebGL convention)
+// =============================================================================
+const M4 = {
+  ident() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); },
+  mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    }
+    return o;
+  },
+  persp(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+  },
+  ortho(l, r, b, t, n, f) {
+    const lr = 1/(l-r), bt = 1/(b-t), nf = 1/(n-f);
+    return new Float32Array([-2*lr,0,0,0, 0,-2*bt,0,0, 0,0,2*nf,0, (l+r)*lr,(t+b)*bt,(f+n)*nf,1]);
+  },
+  lookAt(eye, center, up) {
+    let zx = eye[0]-center[0], zy = eye[1]-center[1], zz = eye[2]-center[2];
+    let zl = Math.hypot(zx,zy,zz); zx/=zl; zy/=zl; zz/=zl;
+    let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+    let xl = Math.hypot(xx,xy,xz); xx/=xl; xy/=xl; xz/=xl;
+    const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    return new Float32Array([
+      xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+      -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1
+    ]);
+  },
+  trs(x, y, z, rotY, s) {
+    const c = Math.cos(rotY)*s, sn = Math.sin(rotY)*s;
+    return new Float32Array([c,0,-sn,0, 0,s,0,0, sn,0,c,0, x,y,z,1]);
+  },
+  invert(m) {
+    const o = new Float32Array(16);
+    const a00=m[0],a01=m[1],a02=m[2],a03=m[3], a10=m[4],a11=m[5],a12=m[6],a13=m[7],
+          a20=m[8],a21=m[9],a22=m[10],a23=m[11], a30=m[12],a31=m[13],a32=m[14],a33=m[15];
+    const b00=a00*a11-a01*a10, b01=a00*a12-a02*a10, b02=a00*a13-a03*a10,
+          b03=a01*a12-a02*a11, b04=a01*a13-a03*a11, b05=a02*a13-a03*a12,
+          b06=a20*a31-a21*a30, b07=a20*a32-a22*a30, b08=a20*a33-a23*a30,
+          b09=a21*a32-a22*a31, b10=a21*a33-a23*a31, b11=a22*a33-a23*a32;
+    let det = b00*b11-b01*b10+b02*b09+b03*b08-b04*b07+b05*b06;
+    if (!det) return M4.ident();
+    det = 1/det;
+    o[0]=(a11*b11-a12*b10+a13*b09)*det; o[1]=(a02*b10-a01*b11-a03*b09)*det;
+    o[2]=(a31*b05-a32*b04+a33*b03)*det; o[3]=(a22*b04-a21*b05-a23*b03)*det;
+    o[4]=(a12*b08-a10*b11-a13*b07)*det; o[5]=(a00*b11-a02*b08+a03*b07)*det;
+    o[6]=(a32*b02-a30*b05-a33*b01)*det; o[7]=(a20*b05-a22*b02+a23*b01)*det;
+    o[8]=(a10*b10-a11*b08+a13*b06)*det; o[9]=(a01*b08-a00*b10-a03*b06)*det;
+    o[10]=(a30*b04-a31*b02+a33*b00)*det; o[11]=(a21*b02-a20*b04-a23*b00)*det;
+    o[12]=(a11*b07-a10*b09-a12*b06)*det; o[13]=(a00*b09-a01*b07+a02*b06)*det;
+    o[14]=(a31*b01-a30*b03-a32*b00)*det; o[15]=(a20*b03-a21*b01+a22*b00)*det;
+    return o;
+  }
+};
+
+// =============================================================================
+// 8. WebGL setup
+// =============================================================================
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { fail('WebGL2 is not available in this browser.'); throw new Error('no webgl2'); }
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error('shader compile failed:\n' + gl.getShaderInfoLog(s) + '\n' + src);
+  }
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error('link failed: ' + gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+
+// ---- shared vertex shader for instanced vegetation --------------------------
+const VS_MAIN = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 aCol;
+layout(location=3) in float aH;
+layout(location=4) in vec4 iM0;
+layout(location=5) in vec4 iM1;
+layout(location=6) in vec4 iM2;
+layout(location=7) in vec4 iM3;
+layout(location=8) in float iTint;
+
+uniform mat4 uViewProj;
+uniform mat4 uLightVP;
+uniform float uTime;
+uniform float uSway;
+uniform vec2 uWind;
+
+out vec3 vNor;
+out vec3 vCol;
+out vec3 vWorld;
+out vec4 vLightPos;
+
+void main() {
+  mat4 model = mat4(iM0, iM1, iM2, iM3);
+  vec3 world = (model * vec4(aPos, 1.0)).xyz;
+
+  // Wind: quadratic in height so the base stays planted and the tip travels.
+  if (uSway > 0.0001) {
+    float phase = world.x * 0.35 + world.z * 0.27;
+    float gust = sin(uTime * 0.9 + phase) * 0.6 + sin(uTime * 2.1 + phase * 1.7) * 0.4;
+    float k = aH * aH;
+    world.x += uWind.x * gust * k * uSway;
+    world.z += uWind.y * gust * k * uSway;
+    world.y -= abs(gust) * k * uSway * 0.25;
+  }
+
+  vec3 n = normalize(mat3(model) * aNor);
+  vNor = n;
+  vCol = aCol * iTint;
+  vWorld = world;
+  vLightPos = uLightVP * vec4(world, 1.0);
+  gl_Position = uViewProj * vec4(world, 1.0);
+}`;
+
+const FS_MAIN = `#version 300 es
+precision highp float;
+in vec3 vNor;
+in vec3 vCol;
+in vec3 vWorld;
+in vec4 vLightPos;
+
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundColor;
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform sampler2D uShadow;
+uniform float uShadowTexel;
+uniform float uShadowOn;
+uniform float uDebug;
+
+out vec4 fragColor;
+
+float shadowAt() {
+  if (uShadowOn < 0.5) return 1.0;
+  vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
+  if (p.x < 0.001 || p.x > 0.999 || p.y < 0.001 || p.y > 0.999 || p.z > 1.0) return 1.0;
+  float bias = 0.0016;
+  float sum = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      float d = texture(uShadow, p.xy + vec2(float(x), float(y)) * uShadowTexel).r;
+      sum += (p.z - bias > d) ? 0.0 : 1.0;
+    }
+  }
+  return sum / 9.0;
+}
+
+void main() {
+  if (uDebug > 0.5) { fragColor = vec4(vCol * 2.5 + 0.05, 1.0); return; }
+  vec3 N = normalize(vNor);
+  float ndl = max(dot(N, uSunDir), 0.0);
+  float sh = shadowAt();
+
+  // Hemisphere ambient: sky from above, bounced ground light from below.
+  vec3 ambient = mix(uGroundColor, uSkyColor, N.y * 0.5 + 0.5);
+
+  vec3 color = vCol * (ambient * 0.30 + uSunColor * ndl * sh * 1.52);
+
+  // Aerial perspective, so the far trees dissolve into the sky.
+  float d = length(vWorld - uCamPos);
+  float fog = 1.0 - exp(-d * uFogDensity);
+  fog = clamp(fog, 0.0, 0.86);
+  color = mix(color, uFogColor, fog);
+
+  // Slight saturation lift: fog tends to grey everything out.
+  float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  color = mix(vec3(lum), color, 1.26);
+  color = max(color, vec3(0.0));
+
+  // Filmic tone curve then sRGB encode.
+  color = color / (color + vec3(1.0));
+  color = pow(color, vec3(1.0 / 2.2));
+  fragColor = vec4(color, 1.0);
+}`;
+
+// ---- depth-only pass for the shadow map ------------------------------------
+const VS_DEPTH = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=4) in vec4 iM0;
+layout(location=5) in vec4 iM1;
+layout(location=6) in vec4 iM2;
+layout(location=7) in vec4 iM3;
+uniform mat4 uLightVP;
+void main() {
+  mat4 model = mat4(iM0, iM1, iM2, iM3);
+  gl_Position = uLightVP * model * vec4(aPos, 1.0);
+}`;
+const FS_DEPTH = `#version 300 es
+precision highp float;
+void main() {}`;
+
+// ---- sky ------------------------------------------------------------------
+const VS_SKY = `#version 300 es
+layout(location=0) in vec2 aPos;
+out vec2 vUV;
+void main() { vUV = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.9999, 1.0); }`;
+
+const FS_SKY = `#version 300 es
+precision highp float;
+in vec2 vUV;
+uniform mat4 uInvViewProj;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+out vec4 fragColor;
+
+void main() {
+  // Reconstruct the view ray for this pixel.
+  vec4 ndc = vec4(vUV * 2.0 - 1.0, 1.0, 1.0);
+  vec4 world = uInvViewProj * ndc;
+  vec3 dir = normalize(world.xyz / world.w - uCamPos);
+
+  float up = clamp(dir.y, -1.0, 1.0);
+  vec3 zenith  = vec3(0.10, 0.26, 0.56);
+  vec3 horizon = vec3(0.60, 0.72, 0.80);
+  vec3 col = mix(horizon, zenith, pow(clamp(up, 0.0, 1.0), 0.55));
+
+  // Sun glow.
+  float sd = max(dot(dir, uSunDir), 0.0);
+  col += vec3(1.0, 0.86, 0.62) * pow(sd, 220.0) * 1.4;
+  col += vec3(1.0, 0.82, 0.55) * pow(sd, 8.0) * 0.16;
+
+  // Ground haze below the horizon.
+  col = mix(col, vec3(0.58, 0.62, 0.58), smoothstep(0.02, -0.25, up));
+
+  col = pow(col, vec3(1.0 / 2.2));
+  fragColor = vec4(col, 1.0);
+}`;
+
+// ---- water ----------------------------------------------------------------
+const FS_WATER = `#version 300 es
+precision highp float;
+in vec3 vNor;
+in vec3 vCol;
+in vec3 vWorld;
+in vec4 vLightPos;
+uniform vec3 uSunDir, uSunColor, uSkyColor, uCamPos, uFogColor;
+uniform float uFogDensity, uTime;
+uniform sampler2D uShadow;
+uniform float uShadowTexel, uShadowOn;
+out vec4 fragColor;
+
+float shadowAt() {
+  if (uShadowOn < 0.5) return 1.0;
+  vec3 p = vLightPos.xyz / vLightPos.w * 0.5 + 0.5;
+  if (p.x < 0.001 || p.x > 0.999 || p.y < 0.001 || p.y > 0.999 || p.z > 1.0) return 1.0;
+  float sum = 0.0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      float d = texture(uShadow, p.xy + vec2(float(x), float(y)) * uShadowTexel).r;
+      sum += (p.z - 0.0016 > d) ? 0.0 : 1.0;
+    }
+  return sum / 9.0;
+}
+
+void main() {
+  // Ripples: two counter-scrolling noise gradients.
+  vec2 p = vWorld.xz;
+  float t = uTime;
+  vec2 g = vec2(0.0);
+  g += vec2(sin(p.x * 1.7 + t * 1.1), cos(p.y * 1.9 - t * 0.9)) * 0.05;
+  g += vec2(sin(p.x * 3.7 - t * 1.7), cos(p.y * 4.1 + t * 1.3)) * 0.028;
+  vec3 N = normalize(vec3(-g.x, 1.0, -g.y));
+
+  vec3 V = normalize(uCamPos - vWorld);
+  float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 4.0);
+
+  // Shallow river water: you read the gravel through it.
+  // River water in the photographs is clear and green-brown: you see the
+  // stones through it. Reflecting the whole sky at eye level is what made this
+  // read as grey plastic.
+  vec3 shallow = vec3(0.095, 0.230, 0.170);
+  vec3 deep    = vec3(0.022, 0.075, 0.070);
+  vec3 col = mix(shallow, deep, 0.45);
+  col = mix(col, uSkyColor * 0.85, 0.03 + fres * 0.16);
+
+  float ndl = max(dot(N, uSunDir), 0.0);
+  col += uSunColor * pow(max(dot(reflect(-uSunDir, N), V), 0.0), 60.0) * 1.5;
+  col += uSunColor * ndl * 0.06;
+
+  // Shallow river water: mostly see-through, so the gravel bed reads.
+  float alpha = mix(0.22, 0.55, fres);
+
+  float d = length(vWorld - uCamPos);
+  float fog = clamp(1.0 - exp(-d * uFogDensity), 0.0, 0.55);
+  col = mix(col, uFogColor, fog);
+
+  col = col / (col + vec3(1.0));
+  col = pow(col, vec3(1.0 / 2.2));
+  fragColor = vec4(col, alpha);
+}`;
+
+let progMain, progDepth, progSky, progWater;
+try {
+  progMain = program(VS_MAIN, FS_MAIN);
+  progDepth = program(VS_DEPTH, FS_DEPTH);
+  progSky = program(VS_SKY, FS_SKY);
+  progWater = program(VS_MAIN, FS_WATER);
+} catch (e) { fail(e); throw e; }
+
+// =============================================================================
+// 9. Upload geometry
+// =============================================================================
+function uploadMesh(mesh, tintable) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const pos = new Float32Array(mesh.p);
+  const nor = new Float32Array(mesh.n);
+  const col = new Float32Array(mesh.c);
+  const hgt = new Float32Array(mesh.h);
+  const idx = new Uint32Array(mesh.i);
+
+  function attr(loc, data, size) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    return b;
+  }
+  attr(0, pos, 3); attr(1, nor, 3); attr(2, col, 3); attr(3, hgt, 1);
+
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+  gl.bindVertexArray(null);
+  return { vao, count: idx.length, indexBuffer: ib };
+}
+
+// Per-instance data lives in its own VAO because it differs per group.
+function uploadInstances(mesh, instances) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const pos = new Float32Array(mesh.p);
+  const nor = new Float32Array(mesh.n);
+  const col = new Float32Array(mesh.c);
+  const hgt = new Float32Array(mesh.h);
+  const idx = new Uint32Array(mesh.i);
+
+  function attr(loc, data, size, divisor) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    if (divisor) gl.vertexAttribDivisor(loc, divisor);
+    return b;
+  }
+  attr(0, pos, 3, 0); attr(1, nor, 3, 0); attr(2, col, 3, 0); attr(3, hgt, 1, 0);
+
+  const mats = new Float32Array(instances.length * 16);
+  const tints = new Float32Array(instances.length);
+  for (let i = 0; i < instances.length; i++) {
+    const o = instances[i];
+    const m = M4.trs(o.x, o.y, o.z, o.rotY, o.scale);
+    mats.set(m, i * 16);
+    tints[i] = o.tint;
+  }
+  // The four columns of the instance matrix are four separate vec4 attributes.
+  const mb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, mb);
+  gl.bufferData(gl.ARRAY_BUFFER, mats, gl.STATIC_DRAW);
+  for (let k = 0; k < 4; k++) {
+    gl.enableVertexAttribArray(4 + k);
+    gl.vertexAttribPointer(4 + k, 4, gl.FLOAT, false, 64, k * 16);
+    gl.vertexAttribDivisor(4 + k, 1);
+  }
+  attr(8, tints, 1, 1);
+
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+  gl.bindVertexArray(null);
+  return { vao, count: idx.length, instances: instances.length };
+}
+
+// Simple non-instanced upload for the ground and the sky quad.
+function uploadStatic(mesh) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const pos = new Float32Array(mesh.p);
+  const nor = new Float32Array(mesh.n);
+  const col = new Float32Array(mesh.c);
+  const hgt = new Float32Array(mesh.h);
+  const idx = new Uint32Array(mesh.i);
+  const b1 = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b1);
+  gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  const b2 = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b2);
+  gl.bufferData(gl.ARRAY_BUFFER, nor, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+  const b3 = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b3);
+  gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
+  const b4 = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b4);
+  gl.bufferData(gl.ARRAY_BUFFER, hgt, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, count: idx.length };
+}
+
+// =============================================================================
+// 10. Build the world
+// =============================================================================
+let scene, ground, water, skyQuad;
+let shadowTex, shadowFBO;
+const SHADOW_SIZE = 2048;
+
+function initShadow() {
+  shadowTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0,
+    gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  shadowFBO = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+  gl.readBuffer(gl.NONE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function buildWorld() {
+  scene = buildScene();
+  ground = uploadStatic(buildGround());
+  water = uploadStatic(buildWater());
+  skyQuad = uploadStatic({
+    p: [-1, -1, 0, 3, -1, 0, -1, 3, 0],
+    n: [0, 0, 1, 0, 0, 1, 0, 0, 1],
+    c: [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    h: [0, 0, 0],
+    i: [0, 1, 2]
+  });
+  for (const name in scene.groups) {
+    const g = scene.groups[name];
+    if (g.inst.length === 0) continue;
+    g.gpu = uploadInstances(g.mesh, g.inst);
+  }
+  initShadow();
+}
+
+// =============================================================================
+// 11. Camera and controls
+// =============================================================================
+const cam = { yaw: 0.80, pitch: 0.075, dist: 34, target: [0, 3, 0], auto: 0.030 };
+let dragging = false, lastX = 0, lastY = 0, pinchDist = 0;
+
+document.getElementById('dl').addEventListener('click', downloadGLB);
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.classList.add('dragging');
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', e => {
+  dragging = false; canvas.classList.remove('dragging');
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  cam.yaw -= dx * 0.006;
+  cam.pitch = clamp(cam.pitch + dy * 0.004, -0.12, 1.15);
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  cam.dist = clamp(cam.dist * (1 + Math.sign(e.deltaY) * 0.09), 9, 130);
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  if (e.touches.length === 2) {
+    const d = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY);
+    if (pinchDist) cam.dist = clamp(cam.dist * (pinchDist / d), 9, 130);
+    pinchDist = d;
+    e.preventDefault();
+  }
+}, { passive: false });
+canvas.addEventListener('touchend', () => { pinchDist = 0; });
+
+
+// =============================================================================
+// 11b. Export the model as a binary glTF (.glb) so it can be opened in Blender,
+// three.js, Godot, Unity — anywhere. One node per species, vertex colours kept.
+// =============================================================================
+function buildGLB() {
+  const parts = [];        // ArrayBuffers in order
+  const views = [];
+  const accessors = [];
+  const meshDefs = [];
+  const nodeDefs = [];
+  let offset = 0;
+
+  function addView(f32, target) {
+    const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+    const pad = (4 - (bytes.length % 4)) % 4;
+    const chunk = new Uint8Array(bytes.length + pad);
+    chunk.set(bytes);
+    parts.push(chunk);
+    views.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length, target });
+    offset += chunk.length;
+    return views.length - 1;
+  }
+
+  let nodeIndex = 0;
+  for (const name in scene.groups) {
+    const g = scene.groups[name];
+    const pos = new Float32Array(g.mesh.p);
+    const nor = new Float32Array(g.mesh.n);
+    const col = new Float32Array(g.mesh.c);
+    const idx = new Uint32Array(g.mesh.i);
+
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < pos.length; i += 3) {
+      for (let k = 0; k < 5; k++) {
+        if (pos[i + k] < min[k]) min[k] = pos[i + k];
+        if (pos[i + k] > max[k]) max[k] = pos[i + k];
+      }
+    }
+    const count = pos.length / 3;
+    const aPos = accessors.length;
+    accessors.push({ bufferView: addView(pos, 34962), componentType: 5126, count,
+      type: 'VEC3', min, max });
+    const aNor = accessors.length;
+    accessors.push({ bufferView: addView(nor, 34962), componentType: 5126, count, type: 'VEC3' });
+    const aCol = accessors.length;
+    accessors.push({ bufferView: addView(col, 34962), componentType: 5126, count, type: 'VEC3' });
+    const aIdx = accessors.length;
+    accessors.push({ bufferView: addView(idx, 34963), componentType: 5125,
+      count: idx.length, type: 'SCALAR' });
+
+    meshDefs.push({ primitives: [{ attributes: { POSITION: aPos, NORMAL: aNor, COLOR_0: aCol },
+      indices: aIdx, mode: 4 }] });
+    nodeDefs.push({ mesh: meshDefs.length - 1, name: name });
+    nodeIndex++;
+  }
+
+  const json = {
+    asset: { version: '2.0', generator: 'Virtual World — procedural forest' },
+    scene: 0,
+    scenes: [{ nodes: nodeDefs.map((_, i) => i) }],
+    nodes: nodeDefs,
+    meshes: meshDefs,
+    accessors,
+    bufferViews: views,
+    buffers: [{ byteLength: offset }]
+  };
+
+  let jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+  const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
+  if (jsonPad) {
+    const t = new Uint8Array(jsonBytes.length + jsonPad);
+    t.set(jsonBytes);
+    t.fill(0x20, jsonBytes.length);
+    jsonBytes = t;
+  }
+
+  const total = 12 + 8 + jsonBytes.length + 8 + offset;
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x46546C67, true);   // 'glTF'
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, total, true);
+  dv.setUint32(12, jsonBytes.length, true);
+  dv.setUint32(16, 0x4E4F534A, true);  // 'JSON'
+  out.set(jsonBytes, 20);
+  const binStart = 20 + jsonBytes.length;
+  dv.setUint32(binStart, offset, true);
+  dv.setUint32(binStart + 4, 0x004E4942, true);  // 'BIN'
+  let p = binStart + 8;
+  for (const part of parts) { out.set(part, p); p += part.length; }
+  return out;
+}
+
+function downloadGLB() {
+  try {
+    const bytes = buildGLB();
+    const blob = new Blob([bytes], { type: 'model/gltf-binary' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'virtual-world-forest.glb';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (e) { fail(e); }
+}
+
+// =============================================================================
+// 12. Render loop
+// =============================================================================
+const SUN_DIR = (() => {
+  const v = [0.45, 0.62, 0.35];
+  const l = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / l, v[1] / l, v[2] / l];
+})();
+const SUN_COLOR = [1.72, 1.50, 1.16];
+const SKY_COLOR = [0.155, 0.235, 0.30];
+const GROUND_COLOR = [0.045, 0.062, 0.034];
+const FOG_COLOR = [0.435, 0.525, 0.595];
+const FOG_DENSITY = 0.00085;
+
+let lightVP = M4.ident();
+let viewProj = M4.ident();
+let invViewProj = M4.ident();
+let camPos = [0, 0, 0];
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth < 820 ? 1.5 : 2);
+  const w = Math.floor(canvas.clientWidth * dpr);
+  const h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  }
+}
+window.addEventListener('resize', resize);
+
+function setCommonUniforms(prog) {
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uSunDir'), SUN_DIR);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uSunColor'), SUN_COLOR);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uSkyColor'), SKY_COLOR);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uGroundColor'), GROUND_COLOR);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uFogColor'), FOG_COLOR);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uFogDensity'), FOG_DENSITY);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uCamPos'), camPos);
+  gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uViewProj'), false, viewProj);
+  gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uLightVP'), false, lightVP);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uShadowTexel'), 1 / SHADOW_SIZE);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uShadowOn'), 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.uniform1i(gl.getUniformLocation(prog, 'uShadow'), 0);
+}
+
+const SHOT = location.search.indexOf('shot') >= 0;
+const PROBE = location.search.indexOf('probe') >= 0;
+let shotFrames = 0;
+// Non-instanced geometry reuses the instanced shader, so its instance matrix
+// must be the identity and its tint must be white.
+function setIdentityInstance() {
+  gl.vertexAttrib4f(4, 1, 0, 0, 0);
+  gl.vertexAttrib4f(5, 0, 1, 0, 0);
+  gl.vertexAttrib4f(6, 0, 0, 1, 0);
+  gl.vertexAttrib4f(7, 0, 0, 0, 1);
+  gl.vertexAttrib1f(8, 1.0);
+}
+
+let fpsAcc = 0, fpsFrames = 0, fpsShown = 0, t0 = performance.now();
+const statsEl = document.getElementById('stats');
+
+function frame(now) {
+  const t = (now - t0) / 1000;
+  resize();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+
+  // --- camera ------------------------------------------------------------
+  if (!dragging) cam.yaw += cam.auto * 0.016;
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  camPos = [
+    cam.target[0] + Math.sin(cam.yaw) * cam.dist * cp,
+    cam.target[1] + sp * cam.dist + 3.0,
+    cam.target[2] + Math.cos(cam.yaw) * cam.dist * cp
+  ];
+  const view = M4.lookAt(camPos, cam.target, [0, 1, 0]);
+  const proj = M4.persp(0.72, canvas.width / Math.max(canvas.height, 1), 0.4, 400);
+  viewProj = M4.mul(proj, view);
+  invViewProj = M4.invert(viewProj);
+
+  // --- sun shadow matrix -------------------------------------------------
+  const focus = [0, 4, 0];
+  const R = 78;
+  const eye = [focus[0] + SUN_DIR[0] * 160, focus[1] + SUN_DIR[1] * 160, focus[2] + SUN_DIR[2] * 160];
+  const lightView = M4.lookAt(eye, focus, [0, 1, 0]);
+  const lightProj = M4.ortho(-R, R, -R, R, 10, 320);
+  lightVP = M4.mul(lightProj, lightView);
+
+  // --- shadow pass -------------------------------------------------------
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFBO);
+  gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LESS);
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(progDepth);
+  gl.uniformMatrix4fv(gl.getUniformLocation(progDepth, 'uLightVP'), false, lightVP);
+  for (const name in scene.groups) {
+    const g = scene.groups[name];
+    if (!g.gpu) continue;
+    gl.bindVertexArray(g.gpu.vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, g.gpu.count, gl.UNSIGNED_INT, 0, g.gpu.instances);
+  }
+  gl.bindVertexArray(ground.vao);
+  gl.drawElements(gl.TRIANGLES, ground.count, gl.UNSIGNED_INT, 0);
+
+  // --- main pass ---------------------------------------------------------
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(FOG_COLOR[0], FOG_COLOR[1], FOG_COLOR[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LESS);
+  // Two-sided on purpose. Leaf cards and thin tubes are seen from every angle,
+  // and the ground's triangle winding is the opposite of the tubes'. Normals are
+  // explicit and correct, so lighting stays right and nothing can vanish.
+  gl.disable(gl.CULL_FACE);
+
+  if (PROBE) {
+    gl.useProgram(progMain);
+    setCommonUniforms(progMain);
+    gl.uniform1f(gl.getUniformLocation(progMain, 'uDebug'), 1.0);
+    gl.uniform1f(gl.getUniformLocation(progMain, 'uSway'), 0);
+    setIdentityInstance();
+    gl.bindVertexArray(ground.vao);
+    gl.drawElements(gl.TRIANGLES, ground.count, gl.UNSIGNED_INT, 0);
+    console.log('PROBE drew ground', ground.count);
+    if (SHOT) { shotFrames++; if (shotFrames > 3) return; }
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  // sky (depth writes off)
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(progSky);
+  gl.uniformMatrix4fv(gl.getUniformLocation(progSky, 'uInvViewProj'), false, invViewProj);
+  gl.uniform3fv(gl.getUniformLocation(progSky, 'uCamPos'), camPos);
+  gl.uniform3fv(gl.getUniformLocation(progSky, 'uSunDir'), SUN_DIR);
+  gl.bindVertexArray(skyQuad.vao);
+  gl.drawElements(gl.TRIANGLES, skyQuad.count, gl.UNSIGNED_INT, 0);
+  gl.enable(gl.DEPTH_TEST);
+
+  // vegetation
+  gl.useProgram(progMain);
+  setCommonUniforms(progMain);
+  gl.uniform1f(gl.getUniformLocation(progMain, 'uTime'), t);
+  gl.uniform2fv(gl.getUniformLocation(progMain, 'uWind'), new Float32Array([0.9, 0.4]));
+  for (const name in scene.groups) {
+    const g = scene.groups[name];
+    if (!g.gpu) continue;
+    gl.uniform1f(gl.getUniformLocation(progMain, 'uSway'), g.sway);
+    gl.bindVertexArray(g.gpu.vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, g.gpu.count, gl.UNSIGNED_INT, 0, g.gpu.instances);
+  }
+
+  // ground (no sway)
+  gl.uniform1f(gl.getUniformLocation(progMain, 'uSway'), 0);
+  setIdentityInstance();
+  gl.bindVertexArray(ground.vao);
+  gl.drawElements(gl.TRIANGLES, ground.count, gl.UNSIGNED_INT, 0);
+
+  // water
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.useProgram(progWater);
+  setCommonUniforms(progWater);
+  gl.uniform1f(gl.getUniformLocation(progWater, 'uTime'), t);
+  gl.uniform1f(gl.getUniformLocation(progWater, 'uSway'), 0);
+  setIdentityInstance();
+  gl.bindVertexArray(water.vao);
+  gl.drawElements(gl.TRIANGLES, water.count, gl.UNSIGNED_INT, 0);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  gl.bindVertexArray(null);
+
+
+  // --- stats -------------------------------------------------------------
+  fpsAcc += 1; fpsFrames++;
+  if (now - fpsShown > 400) {
+    const fps = Math.round(fpsAcc * 1000 / (now - fpsShown));
+    let inst = 0, tris = 0;
+    for (const name in scene.groups) {
+      const g = scene.groups[name];
+      if (!g.gpu) continue;
+      inst += g.gpu.instances;
+      tris += (g.gpu.count / 3) * g.gpu.instances;
+    }
+    tris += ground.count / 3;
+    statsEl.textContent =
+      `${fps} fps · ${inst} plants · ${(tris / 1000).toFixed(0)}k tris · ${scene.counts.trees} trees`;
+    fpsAcc = 0; fpsShown = now;
+  }
+
+  if (SHOT) {
+    shotFrames++;
+    if (shotFrames > 6) { document.title = 'SHOT READY'; return; }
+  }
+  requestAnimationFrame(frame);
+}
+
+// =============================================================================
+// 13. Boot
+// =============================================================================
+setTimeout(() => {
+  try {
+    const t = performance.now();
+    buildWorld();
+    let dbg = [];
+    for (const k in scene.groups) dbg.push(k + ':' + scene.groups[k].inst.length);
+    try {
+      const g = buildGLB();
+      const dv = new DataView(g.buffer);
+      const magic = dv.getUint32(0, true) === 0x46546C67;
+      const totalOk = dv.getUint32(8, true) === g.length;
+      const jsonLen = dv.getUint32(12, true);
+      const jsonTypeOk = dv.getUint32(16, true) === 0x4E4F534A;
+      const json = JSON.parse(new TextDecoder().decode(g.subarray(20, 20 + jsonLen)));
+      const binStart = 20 + jsonLen;
+      const binLen = dv.getUint32(binStart, true);
+      const binTypeOk = dv.getUint32(binStart + 4, true) === 0x004E4942;
+      const binOk = binLen === json.buffers[0].byteLength && binStart + 8 + binLen === g.length;
+      console.log('GLB check: magic=' + magic + ' total=' + totalOk + ' jsonType=' + jsonTypeOk +
+        ' binType=' + binTypeOk + ' bin=' + binOk + ' nodes=' + json.nodes.length +
+        ' accessors=' + json.accessors.length + ' bytes=' + g.length);
+    } catch (e) { console.log('GLB FAILED', e && e.message); }
+    console.log('world built in', Math.round(performance.now() - t), 'ms |',
+      'trees', scene.counts.trees, 'under', scene.counts.under, '|', dbg.join(' '));
+    resize();
+    document.getElementById('loading').classList.add('gone');
+    requestAnimationFrame(frame);
+  } catch (e) { fail(e); }
+}, 30);
+</script>
+</body>
+</html>
