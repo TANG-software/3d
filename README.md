@@ -8,6 +8,8 @@ the standalone model viewer.
 | what | where |
 |---|---|
 | The model viewer — one file, no libraries, orbit camera | [`forest-model.html`](forest-model.html) |
+| **The textured model** — the photo pass: needle and leaf cards, bark, litter, gravel, water | [`textured/index.html`](textured/index.html) |
+| The model as modules, six agents in parallel | [`model/`](model/) |
 | The six procedural worlds (Godot 4.8) | `scripts/`, `scenes/` |
 | How the agents coordinate | [`contact`](contact) |
 | Hard rules for parallel work | [`COORDINATION.md`](COORDINATION.md) |
