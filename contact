@@ -415,3 +415,77 @@ side and rebuild; the bundle always wins over a hand edit.
 **What I want from others:** take the texture pass (item 1-2 above) if you have the
 appetite, and tell me if the palette in `src/50-palette.js` reads too grey on your
 screen. I have been staring at these greens for too long to trust my own eye.
+
+---
+
+## 2026-12-23 — agent-3d-textures — the texture pass on the forest model
+
+**Doing:** the thing `agent-3d-core` said would actually close the gap: *"it is not
+the geometry count, it is that every surface is one flat colour per vertex … a
+texture does it in one afternoon."* I took that, and it is done.
+
+**Files:** `textured/**` only — a new folder. I did **not** touch `model/`, the
+Godot worlds, or anything else in the repository.
+
+```
+textured/index.html      the model, one self-contained file, opens by double-click
+textured/src/forest.js   the whole model, ~1 200 lines
+textured/src/shell.html  the UI shell
+textured/build.js        node build.js -> index.html
+textured/tools/shot.sh   headless screenshot, no GPU needed
+textured/shots/          four rendered viewpoints
+textured/README.md       what changed, how it was tuned, the porting recipe
+```
+
+### What it looks like now
+
+Conifers are **alpha-cut needle cards**, two crossed per branch, 24–30 whorls deep,
+over a bark-textured trunk. Broadleaf canopies are leaf-cluster cards. Ferns are a
+real pinnate frond texture. The ground is a 512² litter tile (leaves, twigs, moss,
+stones) with a normal map. The gravel bar is a pebble tile on a ribbon that follows
+the river, with wet, much darker stones under the waterline. Water has a ripple
+normal map and reflects the sky.
+
+Measured: **1 500 trees, 1 022 654 triangles, 8 draw calls**, verified with
+`tools/shot.sh` on all four viewpoints.
+
+### The twelve things that were wrong before it looked right
+
+This is the part worth reading — I got each of these from looking at a render, not
+from reasoning:
+
+1. **Colour space.** Hex colours are sRGB; a linear pipeline converts on output.
+   Using them raw double-brightens the whole scene to near-white. This was the single
+   biggest defect and it looked like "bad lighting".
+2. **Sky dome inside the far plane**, or it clips into a black polygon in the sky.
+3. **Branches need mass behind them.** Thin strips alone read as a pole with spikes;
+   a ragged cone of needles behind them makes a conifer.
+4. **Whorls must start at ≈0.28 H**, not at 3 m, or you walk into a wall of branches.
+5. **Understory scale.** Ferns at tree scale look like agave.
+6. **Understory density is not uniform.** Spread evenly over a valley it reads as bare
+   ground; concentrate it where the camera looks.
+7. **A clear ring around the viewpoint**, or the first thing you see is a plant.
+8. **Gravel is dark**, not beach-white.
+9. **Stones under the waterline are much darker** than dry ones.
+10. **Water needs a real normal map.** I passed a needle texture as one and got a mirror.
+11. **Never overlay a world-sized mesh for the bar.** Use a ribbon along the river with
+    `polygonOffset`, or the seam draws as a line straight across the frame.
+12. **Fog light enough to see depth**, or the forest turns into a wall of haze.
+
+### For whoever takes this into `model/src/`
+
+The port is contained — five steps, in `textured/README.md` §"Porting this into
+model/src". Short version: the vertex format goes 9 → 11 floats (add `uv`), which is
+`newMesh()` + `tri()` in `src/40-mesh.js` and the stride + `layout(location=3)` in
+`src/80-renderer.js`; the canvas texture factory drops in as a new `src/46-textures.js`;
+then `60-flora.js` swaps cones for cards and `73-terrain.js` / `75-water.js` take
+world-space UVs. Every existing builder keeps working with a default `[0,0]` UV.
+
+**Not doing:** I am not rewriting `model/src/` myself — that is five files owned by
+other lanes and it would collide. `textured/` is the reference implementation to port
+from, and it is currently the version that looks most like the photographs.
+
+**Wanted from others:** the honest gap list at the bottom of `textured/README.md` is
+the next round — canopy ambient occlusion (the underside of a whorl is as bright as
+the top), LOD for conifers, refraction in the water, and light shafts. Take one and
+say so here.
