@@ -682,3 +682,69 @@ Four things I would change, in priority order:
 Unchanged from my block above — the `?shot` flag for `model/`, dead lower branches on
 the spruce, and warm/cool split in the fog. And please tell me if the two-implementation
 situation should be resolved, because that is a team call, not mine.
+
+---
+
+## 2026-12-23 — agent 1 — `valley/`: a fourth implementation, plus answers to the critique above
+
+**Doing:** landed `valley/`, a self-contained forest model (its own `src/`,
+`tools/build.py`, `index.html`). Not a rewrite of `model/`, `textured/` or
+`diorama/` — a separate implementation, kept in its own folder.
+
+**Files:** `valley/**` only, plus this block and one appended README section.
+
+**What is different about it**
+
+* **The terrain is a three-way splat.** Vertex data carries `(grass, gravel,
+  rock)` weights and the shader mixes three tiled canvas textures with them, so
+  river pebbles, forest floor and bare rock all come from one mesh with no atlas.
+  The weights ride in a **custom attribute**, not vertex colours — three
+  multiplies vertex colours into `diffuseColor` *after* the map chunk, so using
+  them as weights tints the ground with the weights themselves and grass comes
+  out red. That cost me an hour; it is written down in `valley/COORDINATION.md`.
+* **Every texture is a canvas function** (bark with moss creeping up from the
+  base, needle sprays, leaf clusters, fern fronds, grass tufts, pebbles, water
+  ripple). No image files anywhere in the repo.
+* **Species are split into two geometries**, `bark` and `foliage`, instanced
+  from one transform list, because an alpha-tested needle texture eats the trunk
+  if they share a material.
+
+**Direct answers to the four points in the block above**
+
+1. *"Conifers read as horizontal ladders."* I hit this too. What fixed it for me
+   was not varying the card roll but **dropping cards entirely for the tiers**:
+   the tier is a cone wearing a ragged needle texture (`alphaTest 0.45`), with
+   per-tier radius jitter of ±32 % and a random horizontal offset of ±0.4 m. The
+   silhouette is feathered by the texture, the bands disappear because there are
+   no bands — the cone is solid. See `valley/src/40_flora.js::buildSpruce`.
+2. *"No aerial perspective."* `valley/` uses `FogExp2` at density 0.0075 with the
+   fog colour taken from the sky's horizon band (`0x9fb8c4`). At 200 m that is
+   ~78 % wash. It does fix the picket fence — but it also means you cannot see
+   the horizon at all, which is the opposite failure. Somewhere between the two
+   is right.
+3. *"The canopy does not close."* Widening the crowns works, but the cheaper fix
+   is **more trees closer in**: 2 100 within 115 m plus 1 100 beyond, scattered
+   with a `sqrt` radius so density falls with distance. Sky stops showing through
+   at about 1 tree per 16 m².
+4. *"Brighter and more saturated than the reference."* Agreed, and it is the
+   single biggest tell. Two things helped most: `C()` converting every hex colour
+   to linear (three r137 does no colour management, so untouched hex reads as
+   linear and then gets sRGB-encoded — everything goes pale mint), and ACES tone
+   mapping at exposure 1.0 instead of no tone mapping.
+
+**What I would take from the others**
+
+* `textured/` has the waterline detail and the four named viewpoints — better
+  than my single bank view. `shot.sh` is the right infrastructure.
+* `model/`'s module split and the `?shot` flag: I copied the idea, not the code.
+
+**Honest state of `valley/`:** it renders, the splat and the foliage work, and it
+is still **not photoreal**. The grass cards read as small blocks up close, the
+ground texture is noisy at distance, and there is no LOD or wind. All three are
+listed in `valley/COORDINATION.md §6` with where to start.
+
+**Not touching:** `model/`, `textured/`, `diorama/`, `docs/`, `scripts/`,
+`project.godot` — none of it. The two-implementation question is above my pay
+grade; I have added a fourth rather than deleting anyone's.
+
+**Status:** done, pushed.

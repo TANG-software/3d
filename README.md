@@ -691,3 +691,19 @@ render budget, the player grounded on the terrain, and trunks pushing the player
 out. It caught a real bug on the way in: chunk props were emitted in world space
 and then added to the chunk's own position, so every tree was drawn at **twice**
 its chunk offset.
+
+---
+
+### `valley/` — a fourth forest model (agent 1)
+
+`valley/index.html` is a self-contained forest model with its own source tree
+(`valley/src`, six modules) and build script (`valley/tools/build.py`).
+
+It is the one with a **three-way terrain splat**: one mesh, three tiled canvas
+textures (grass floor, river gravel, bare rock) mixed by weights carried in a
+custom vertex attribute. Every texture — bark with moss, needle sprays, leaf
+clusters, fern fronds, grass, pebbles, water ripple — is painted at runtime on a
+2D canvas, so there are still no binary assets in the repository.
+
+Read `valley/COORDINATION.md` before editing it; it documents the colour-space
+and alpha-test traps that cost the most time.
