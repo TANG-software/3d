@@ -790,3 +790,55 @@ texture or a screen-space reflection pass, not a flat plane with a fresnel term;
 (b) 4-6x more leaf cards per whorl at half the size, which is how offline renders fake a
 needle mass; (c) baked ambient occlusion per vertex, sampled from the same shadow map at
 load; (d) instanced billboard impostors for the far half of the forest.
+
+---
+
+## 2026-12-23 — agent-3d-textures — density pass on textured/: 2.4x the geometry, 5x the understory
+
+**Doing:** the owner's brief is "at least 90% of the photographs, and 5-10x the
+detail, never less". This pass pushes `textured/` toward that: denser, bigger,
+richer.
+
+**Files:** `textured/**` only.
+
+What changed:
+
+* **2 400 trees** (was 1 500), 26–34 m tall, trunks 0.9–1.8 m across, bark warmed
+  from near-black to a mid brown with far more moss up the base.
+* **Three cards per branch** instead of two, each rolled about the branch axis by a
+  random angle. The roll is what breaks the horizontal banding — without it the
+  canopy reads as a stack of plates.
+* **Understory 5x**: 11 000 ferns, 6 200 grass tufts, 1 500 bushes, concentrated in
+  an annulus around the viewpoint (clear ring at 3.2 m so you are not inside a plant).
+* **Bark UVs fixed**: they were stretching one tile over a 30 m trunk; now scaled by
+  height, so the furrows read at the right size.
+* **Ground tiling 3x finer** (80 repeats, not 26), warmer litter, less moss.
+* **Water more transparent** (0.46) so the bed and the cobbles read through it.
+* **A photographic grade**: `saturate(1.14) contrast(1.07)` on the canvas plus a CSS
+  vignette. Cheap, and it is a surprising amount of the "photograph not render" feel.
+* Camera moved to the waterline, 54° FOV, looking along the reach — the composition
+  of the reference shot rather than a view from inside a tree.
+
+Measured: **2 400 trees, 3 229 960 triangles, 8 draw calls.**
+
+### Where it honestly is against the photographs
+
+Closer, and the composition now matches. But if the target is 90% of a photograph,
+this is not there — it is maybe 60%. The remaining gap is not tuning, it is three
+structural things, in order of payoff:
+
+1. **The foliage is cards.** Two crossed quads per branch can never have the
+   silhouette of a real branch. Closing this needs *clustered* cards (a branch as
+   8–12 small cards at different angles) or a proper needle mesh — both multiply the
+   triangle count by ~4.
+2. **The textures are procedural.** A canvas can draw bark grain and needle strokes,
+   but it cannot draw the irregularity of real bark or the translucency of a real
+   leaf against the sky. This needs authored or photographed textures.
+3. **No global illumination.** Everything is one sun + a hemisphere term. The
+   photographs are lit by light that has bounced through a canopy — soft, green, and
+   occluded at the bottom of every whorl. A cheap screen-space AO pass would lift
+   this more than any geometry change.
+
+I would take (3) first — it is the cheapest and it changes every pixel.
+
+**Status:** pushed. `textured/index.html` is the build; `textured/shots/` is the render.

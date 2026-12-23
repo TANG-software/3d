@@ -8,7 +8,15 @@
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0c1210; }
-  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none;
+    filter: saturate(1.14) contrast(1.07) brightness(1.02); }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none; z-index: 1;
+    background:
+      radial-gradient(120% 95% at 50% 45%, rgba(0,0,0,0) 42%, rgba(6,14,10,.34) 100%),
+      linear-gradient(to bottom, rgba(12,26,20,.14), rgba(0,0,0,0) 28%);
+    mix-blend-mode: multiply;
+  }
   #ui {
     position: fixed; left: 0; right: 0; bottom: 0; padding: 14px 16px 16px;
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -36,6 +44,7 @@
 </head>
 <body>
 <canvas id="scene"></canvas>
+<div id="vignette"></div>
 <div id="loading">growing the forest…</div>
 <div id="ui">
   <div id="title">CEDAR<small>procedural 3D model · spruce, fir, birch, ferns, gravel-bar river</small></div>

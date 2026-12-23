@@ -8,7 +8,15 @@
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0c1210; }
-  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none;
+    filter: saturate(1.14) contrast(1.07) brightness(1.02); }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none; z-index: 1;
+    background:
+      radial-gradient(120% 95% at 50% 45%, rgba(0,0,0,0) 42%, rgba(6,14,10,.34) 100%),
+      linear-gradient(to bottom, rgba(12,26,20,.14), rgba(0,0,0,0) 28%);
+    mix-blend-mode: multiply;
+  }
   #ui {
     position: fixed; left: 0; right: 0; bottom: 0; padding: 14px 16px 16px;
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -36,6 +44,7 @@
 </head>
 <body>
 <canvas id="scene"></canvas>
+<div id="vignette"></div>
 <div id="loading">growing the forest…</div>
 <div id="ui">
   <div id="title">CEDAR<small>procedural 3D model · spruce, fir, birch, ferns, gravel-bar river</small></div>
@@ -145,7 +154,7 @@
     const ctx = cv.getContext('2d');
     const r = mulberry32(birch ? 707 : 303);
 
-    ctx.fillStyle = birch ? '#d9d6cb' : '#4a3b2c';
+    ctx.fillStyle = birch ? '#d9d6cb' : '#6a5641';
     ctx.fillRect(0, 0, W, H);
 
     if (birch) {
@@ -166,7 +175,7 @@
       for (let i = 0; i < 260; i++) {
         const x = r() * W;
         const w = 1 + r() * 5;
-        const dark = 12 + r() * 40;
+        const dark = 34 + r() * 42;
         ctx.fillStyle = `rgba(${dark},${dark * 0.82},${dark * 0.62},${0.25 + r() * 0.5})`;
         ctx.beginPath();
         let yy = 0;
@@ -182,13 +191,13 @@
       // plates between the furrows
       for (let i = 0; i < 1200; i++) {
         const x = r() * W, y = r() * H;
-        const g = 60 + r() * 60;
+        const g = 96 + r() * 66;
         ctx.fillStyle = `rgba(${g},${g * 0.82},${g * 0.62},${0.05 + r() * 0.16})`;
         ctx.fillRect(x, y, 1 + r() * 4, 3 + r() * 16);
       }
       // moss creeping up the base
-      for (let i = 0; i < 700; i++) {
-        const y = H - Math.pow(r(), 1.8) * H * 0.5;
+      for (let i = 0; i < 2400; i++) {
+        const y = H - Math.pow(r(), 1.5) * H * 0.78;
         const x = r() * W;
         ctx.fillStyle = `rgba(${52 + r() * 40},${86 + r() * 50},${30 + r() * 26},${0.10 + r() * 0.35})`;
         ctx.beginPath();
@@ -197,7 +206,7 @@
       }
     }
     // fine grain everywhere
-    for (let i = 0; i < 9000; i++) {
+    for (let i = 0; i < 11000; i++) {
       const x = r() * W, y = r() * H, a = r() * 0.10;
       ctx.fillStyle = r() > 0.5 ? `rgba(0,0,0,${a})` : `rgba(255,255,255,${a * 0.6})`;
       ctx.fillRect(x, y, 1, 1);
@@ -222,22 +231,22 @@
     ctx.quadraticCurveTo(W * 0.5, stemY - 14 + (r() - 0.5) * 10, W, stemY + (r() - 0.5) * 10);
     ctx.stroke();
 
-    const needles = 620;
+    const needles = 430;
     for (let i = 0; i < needles; i++) {
       const t = r();
       const x = t * W;
-      const baseY = stemY - 10 * Math.sin(t * Math.PI) + (r() - 0.5) * 8;
+      const baseY = stemY - 10 * Math.sin(t * Math.PI) + (r() - 0.5) * 26;
       const side = r() > 0.5 ? 1 : -1;
-      const len = 12 + r() * 34 * (1 - Math.abs(t - 0.5) * 0.7);
+      const len = 9 + r() * 22 * (1 - Math.abs(t - 0.5) * 0.7);
       const ang = side * (0.5 + r() * 0.75);
       const ex = x + Math.cos(ang) * len * (r() > 0.5 ? 1 : -1);
       const ey = baseY + Math.sin(ang) * len * side;
       const shade = 0.45 + r() * 0.55;
-      const g = Math.floor((58 + shade * 52) * tint);
-      const rr = Math.floor((26 + shade * 26) * tint);
-      const bb = Math.floor((22 + shade * 24) * tint);
+      const g = Math.floor((46 + shade * 44) * tint);
+      const rr = Math.floor((22 + shade * 22) * tint);
+      const bb = Math.floor((18 + shade * 20) * tint);
       ctx.strokeStyle = `rgba(${rr},${g},${bb},${0.75 + r() * 0.25})`;
-      ctx.lineWidth = 1.1 + r() * 1.6;
+      ctx.lineWidth = 1.0 + r() * 1.3;
       ctx.beginPath();
       ctx.moveTo(x, baseY);
       ctx.lineTo(ex, ey);
@@ -344,7 +353,7 @@
     const cv = canvas(S, S);
     const ctx = cv.getContext('2d');
     const r = mulberry32(seed);
-    ctx.fillStyle = '#2f2718';
+    ctx.fillStyle = '#2b2416';
     ctx.fillRect(0, 0, S, S);
 
     // damp earth mottling
@@ -371,10 +380,10 @@
       ctx.restore();
     }
     // moss patches
-    for (let i = 0; i < 700; i++) {
-      const x = r() * S, y = r() * S, rad = 3 + r() * 18;
+    for (let i = 0; i < 1100; i++) {
+      const x = r() * S, y = r() * S, rad = 3 + r() * 20;
       const g = r();
-      ctx.fillStyle = `rgba(${Math.floor(44 + g * 30)},${Math.floor(74 + g * 46)},${Math.floor(28 + g * 24)},${0.18 + r() * 0.4})`;
+      ctx.fillStyle = `rgba(${Math.floor(38 + g * 34)},${Math.floor(76 + g * 54)},${Math.floor(26 + g * 26)},${0.22 + r() * 0.5})`;
       ctx.beginPath();
       ctx.arc(x, y, rad, 0, 7);
       ctx.fill();
@@ -515,7 +524,7 @@
       for (let s = 0; s < seg; s++) {
         const a = (s / seg) * Math.PI * 2;
         const ca = Math.cos(a), sa = Math.sin(a);
-        mb.vert(ca * rad + ox, y, sa * rad + oz, s / seg, t, ca, 0.05, sa);
+        mb.vert(ca * rad + ox, y, sa * rad + oz, (s / seg) * 2.0, t * height * 0.30, ca, 0.05, sa);
       }
     }
     for (let rI = 0; rI < rings; rI++) {
@@ -530,18 +539,21 @@
 
   // A textured card: two triangles carrying a cut-out texture. `w` and `h` are
   // the card size, `pivot` is where it attaches to the branch.
-  function addCard(mb, cx, cy, cz, dirX, dirZ, w, h, droop, flipUV) {
-    // card runs along (dirX,dirZ), facing perpendicular to it
+  function addCard(mb, cx, cy, cz, dirX, dirZ, w, h, droop, flipUV, roll) {
+    // The card runs along (dirX,dirZ) and hangs down, tilted about the branch
+    // axis by `roll` so a whorl is a ragged mass instead of a stack of plates.
     const px = -dirZ, pz = dirX;
+    const rl = roll === undefined ? 0 : roll;
+    const dx = px * Math.sin(rl) * h, dz = pz * Math.sin(rl) * h;
+    const dy = -Math.cos(rl) * droop;
     const x0 = cx - dirX * w * 0.5, z0 = cz - dirZ * w * 0.5;
     const x1 = cx + dirX * w * 0.5, z1 = cz + dirZ * w * 0.5;
-    const y1 = cy - droop;
     const nx = px, nz = pz;
     const u0 = flipUV ? 1 : 0, u1 = flipUV ? 0 : 1;
     const a = mb.vert(x0, cy, z0, u0, 1, nx, 0.35, nz);
     const b = mb.vert(x1, cy, z1, u1, 1, nx, 0.35, nz);
-    const c = mb.vert(x1, y1, z1, u1, 0, nx, 0.35, nz);
-    const d = mb.vert(x0, y1, z0, u0, 0, nx, 0.35, nz);
+    const c = mb.vert(x1 + dx, cy + dy, z1 + dz, u1, 0, nx, 0.35, nz);
+    const d = mb.vert(x0 + dx, cy + dy, z0 + dz, u0, 0, nx, 0.35, nz);
     mb.quad(a, b, c, d);
   }
 
@@ -552,7 +564,7 @@
     const trunk = new MB(), fol = new MB();
     const H = opts.height * (0.85 + r() * 0.3);
     const trunkR = opts.trunkR * (0.85 + r() * 0.3);
-    addTrunk(trunk, H, trunkR, trunkR * 0.14, 7, 5);
+    addTrunk(trunk, H, trunkR, trunkR * 0.14, 10, 7);
 
     const whorls = opts.whorls;
     for (let i = 0; i < whorls; i++) {
@@ -564,11 +576,15 @@
       for (let k = 0; k < branches; k++) {
         const a = i * 2.399 + (k / branches) * Math.PI * 2 + r() * 0.35;
         const dx = Math.cos(a), dz = Math.sin(a);
-        const cardW = len * 1.55;
-        const cardH = len * (0.95 + r() * 0.4);
+        const cardW = len * 1.15;
+        const cardH = len * (1.0 + r() * 0.35);
         // two crossed cards per branch, so it reads from every angle
-        addCard(fol, dx * len * 0.5, y, dz * len * 0.5, dx, dz, cardW, cardH, droop, false);
-        addCard(fol, dx * len * 0.5, y - 0.05, dz * len * 0.5, -dz, dx, cardW * 0.85, cardH, droop * 0.9, true);
+        addCard(fol, dx * len * 0.45, y, dz * len * 0.45, dx, dz, cardW, cardH, droop * 1.5, false, (r() - 0.5) * 1.3);
+        addCard(fol, dx * len * 0.45, y - 0.06, dz * len * 0.45, -dz, dx, cardW * 0.8, cardH, droop * 1.35, true, (r() - 0.5) * 1.3);
+        const rl = (r() - 0.5) * 1.2;
+        const rdx = Math.cos(a + rl), rdz = Math.sin(a + rl);
+        addCard(fol, dx * len * 0.62, y - droop * 0.35, dz * len * 0.62, rdx, rdz,
+          cardW * 0.62, cardH * 0.7, droop * 0.7, r() > 0.5, (r() - 0.5) * 1.6);
       }
     }
     return { trunk: trunk.geometry(), foliage: fol.geometry() };
@@ -578,7 +594,7 @@
     const r = mulberry32(seed);
     const trunk = new MB(), fol = new MB();
     const H = 16 * (0.85 + r() * 0.35);
-    addTrunk(trunk, H, 0.22 * (0.85 + r() * 0.4), 0.05, 7, 6);
+    addTrunk(trunk, H, 0.26 * (0.85 + r() * 0.4), 0.05, 9, 6);
 
     const blobs = 7;
     for (let i = 0; i < blobs; i++) {
@@ -692,15 +708,15 @@
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.outputEncoding = THREE.sRGBEncoding;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.92;
+    renderer.toneMappingExposure = 1.0;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xcadbe0).convertSRGBToLinear();
-    scene.fog = new THREE.FogExp2(new THREE.Color(0xc7d6d4).convertSRGBToLinear(), 0.0062);
+    scene.fog = new THREE.FogExp2(new THREE.Color(0xcfe0da).convertSRGBToLinear(), 0.0042);
 
-    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.06, 900);
+    const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.06, 900);
 
     // --- environment
     const envTex = new THREE.CanvasTexture(skyEnvCanvas());
@@ -709,7 +725,7 @@
     scene.environment = envTex;
 
     // --- light
-    const sun = new THREE.DirectionalLight(0xfff2dc, 2.9);
+    const sun = new THREE.DirectionalLight(0xfff3de, 3.0);
     sun.position.set(34, 52, -46);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
@@ -723,7 +739,7 @@
     sun.shadow.normalBias = 0.04;
     scene.add(sun, sun.target);
 
-    scene.add(new THREE.HemisphereLight(0xa9c8e8, 0x33402a, 0.75));
+    scene.add(new THREE.HemisphereLight(0xb2d0ec, 0x3a4a2c, 0.95));
     scene.add(new THREE.AmbientLight(0x4a5642, 0.28));
 
     // --- sky dome
@@ -757,10 +773,10 @@
     const grassTex = tex(grassTexture(71));
     const groundTex = tex(groundTexture(83));
     const gravelTex = tex(gravelTexture(97));
-    groundTex.repeat.set(26, 26);
-    gravelTex.repeat.set(60, 60);
+    groundTex.repeat.set(80, 80);
+    gravelTex.repeat.set(150, 150);
     const groundNormal = normalFrom(groundTexture(83), 1.6);
-    groundNormal.repeat.set(26, 26);
+    groundNormal.repeat.set(80, 80);
     const barkNormal = normalFrom(barkTexture(false), 2.2);
 
     // --- terrain: two materials (litter, gravel) blended by vertex colour is
@@ -858,7 +874,7 @@
     const waterMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color(0x2b4238).convertSRGBToLinear(),
       roughness: 0.18, metalness: 0.0,
-      transparent: true, opacity: 0.66,
+      transparent: true, opacity: 0.46,
       clearcoat: 0.4, clearcoatRoughness: 0.2,
       envMapIntensity: 0.45, side: THREE.DoubleSide,
       normalMap: ripple, normalScale: new THREE.Vector2(0.7, 0.7)
@@ -869,11 +885,11 @@
 
     // --- vegetation materials
     const needleMatA = new THREE.MeshStandardMaterial({
-      map: needleA, alphaTest: 0.42, side: THREE.DoubleSide,
+      map: needleA, alphaTest: 0.55, side: THREE.DoubleSide,
       roughness: 0.85, metalness: 0.0, color: 0xffffff
     });
     const needleMatB = new THREE.MeshStandardMaterial({
-      map: needleB, alphaTest: 0.42, side: THREE.DoubleSide,
+      map: needleB, alphaTest: 0.55, side: THREE.DoubleSide,
       roughness: 0.85, metalness: 0.0, color: 0xffffff
     });
     const leafMat = new THREE.MeshStandardMaterial({
@@ -881,7 +897,7 @@
       roughness: 0.8, metalness: 0.0
     });
     const barkMat = new THREE.MeshStandardMaterial({
-      map: barkDark, normalMap: barkNormal, normalScale: new THREE.Vector2(1.2, 1.2),
+      map: barkDark, normalMap: barkNormal, normalScale: new THREE.Vector2(0.6, 0.6),
       roughness: 0.95, metalness: 0.0, color: 0xa89a88
     });
     const birchMat = new THREE.MeshStandardMaterial({
@@ -898,11 +914,11 @@
     });
 
     // --- geometry library
-    const spruce = [makeConifer(11, { height: 24, trunkR: 0.42, whorls: 26, low: 0.22, spread: 2.9, droop: 1.5 }),
-                    makeConifer(29, { height: 21, trunkR: 0.36, whorls: 24, low: 0.25, spread: 2.5, droop: 1.3 }),
-                    makeConifer(47, { height: 27, trunkR: 0.48, whorls: 28, low: 0.2, spread: 3.2, droop: 1.6 })];
-    const fir = [makeConifer(61, { height: 22, trunkR: 0.34, whorls: 30, low: 0.18, spread: 2.2, droop: 1.0 }),
-                 makeConifer(73, { height: 19, trunkR: 0.3, whorls: 28, low: 0.2, spread: 2.0, droop: 0.9 })];
+    const spruce = [makeConifer(11, { height: 30, trunkR: 0.52, whorls: 30, low: 0.24, spread: 3.5, droop: 1.7 }),
+                    makeConifer(29, { height: 26, trunkR: 0.46, whorls: 28, low: 0.26, spread: 3.0, droop: 1.5 }),
+                    makeConifer(47, { height: 34, trunkR: 0.60, whorls: 32, low: 0.22, spread: 3.9, droop: 1.9 })];
+    const fir = [makeConifer(61, { height: 28, trunkR: 0.44, whorls: 34, low: 0.2, spread: 2.7, droop: 1.2 }),
+                 makeConifer(73, { height: 24, trunkR: 0.40, whorls: 32, low: 0.22, spread: 2.4, droop: 1.1 })];
     const birch = [makeBirch(91), makeBirch(113)];
     const snag = [makeSnag(131)];
     const fernG = [makeFern(151), makeFern(167)];
@@ -921,7 +937,7 @@
     }
     const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v3 = new THREE.Vector3(), s3 = new THREE.Vector3();
 
-    const VIEWPOINT = new THREE.Vector3(riverX(12) + 9.0, 1.72, 12);
+    const VIEWPOINT = new THREE.Vector3(riverX(24) + 6.4, 1.58, 24);
     const TREE_AREA = WORLD * 0.94;
 
     function placeTree(geo, mat, x, y, z, scale, yaw, tilt) {
@@ -934,14 +950,14 @@
     }
 
     let trees = 0, guard = 0;
-    while (trees < 1500 && guard < 60000) {
+    while (trees < 2400 && guard < 90000) {
       guard++;
       const x = rand(-TREE_AREA / 2, TREE_AREA / 2);
       const z = rand(-TREE_AREA / 2, TREE_AREA / 2);
       const d = Math.abs(x - riverX(z));
-      if (d < 8.4) continue;
-      if (Math.hypot(x - VIEWPOINT.x, z - VIEWPOINT.z) < 7.0) continue;
-      if (fbm(x * 0.05 + 3, z * 0.05 + 8, 2) < 0.13) continue;
+      if (d < 7.6) continue;
+      if (Math.hypot(x - VIEWPOINT.x, z - VIEWPOINT.z) < 9.0) continue;
+      if (fbm(x * 0.05 + 3, z * 0.05 + 8, 2) < 0.10) continue;
       const y = groundHeight(x, z);
       const roll = rng();
       let set, mat;
@@ -950,7 +966,7 @@
       else if (roll > 0.69) { set = fir[Math.floor(rng() * 2)]; mat = barkMat; }
       else { set = spruce[Math.floor(rng() * 3)]; mat = barkMat; }
 
-      let scale = rand(0.7, 1.25);
+      let scale = rand(0.66, 1.05);
       if (rng() < 0.03) scale *= 1.4;
       q.setFromEuler(new THREE.Euler(rand(-0.03, 0.03), rand(0, Math.PI * 2), rand(-0.03, 0.03)));
       v3.set(x, y - 0.15, z);
@@ -970,23 +986,23 @@
       return [VIEWPOINT.x + Math.cos(a) * r, VIEWPOINT.z + Math.sin(a) * r];
     }
 
-    for (let i = 0; i < 4600; i++) {
+    for (let i = 0; i < 11000; i++) {
       let x, z;
-      if (i % 10 < 7) { [x, z] = nearViewpoint(32, 4.5); }
+      if (i % 10 < 8) { [x, z] = nearViewpoint(38, 3.6); }
       else { x = rand(-TREE_AREA / 2, TREE_AREA / 2); z = rand(-TREE_AREA / 2, TREE_AREA / 2); }
       if (Math.abs(x - riverX(z)) < 6.4) continue;
       const y = groundHeight(x, z);
       q.setFromEuler(new THREE.Euler(0, rand(0, Math.PI * 2), 0));
       v3.set(x, y, z);
-      const s = rand(0.42, 0.85);
+      const s = rand(0.38, 0.78);
       s3.set(s, s, s);
       m4.compose(v3, q, s3);
       push('fern', fernG[i % 2], fernMat, m4.clone());
     }
 
-    for (let i = 0; i < 3200; i++) {
+    for (let i = 0; i < 6200; i++) {
       let x, z;
-      if (i % 10 < 6) { [x, z] = nearViewpoint(28, 4.0); }
+      if (i % 10 < 7) { [x, z] = nearViewpoint(34, 3.2); }
       else { x = rand(-TREE_AREA / 2, TREE_AREA / 2); z = rand(-TREE_AREA / 2, TREE_AREA / 2); }
       if (Math.abs(x - riverX(z)) < 5.6) continue;
       const y = groundHeight(x, z);
@@ -998,7 +1014,7 @@
       push('grass', grassG[i % 2], grassMat, m4.clone());
     }
 
-    for (let i = 0; i < 420; i++) {
+    for (let i = 0; i < 1500; i++) {
       let x, z;
       if (i % 10 < 5) { [x, z] = nearViewpoint(36, 3.0); }
       else { x = rand(-TREE_AREA / 2, TREE_AREA / 2); z = rand(-TREE_AREA / 2, TREE_AREA / 2); }
@@ -1065,7 +1081,7 @@
     const state = { target: new THREE.Vector3(0, 2, 0), dist: 26, yaw: 0.6, pitch: 0.12, dragging: false, panning: false, lx: 0, ly: 0 };
 
     const views = {
-      riverbank: { pos: [VIEWPOINT.x, VIEWPOINT.y, VIEWPOINT.z], target: [riverX(-38) + 1.5, 0.9, -38] },
+      riverbank: { pos: [VIEWPOINT.x, VIEWPOINT.y, VIEWPOINT.z], target: [riverX(-46) + 2.0, 1.4, -46] },
       forest: { pos: [riverX(6) - 24, 2.0, 20], target: [riverX(-24) + 4, 7.0, -22] },
       canopy: { pos: [riverX(0) - 6, 2.6, 8], target: [riverX(-18), 18.0, -18] },
       aerial: { pos: [40, 44, 62], target: [-2, 2, -14] }
