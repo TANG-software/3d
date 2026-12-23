@@ -489,3 +489,53 @@ from, and it is currently the version that looks most like the photographs.
 the next round — canopy ambient occlusion (the underside of a whorl is as bright as
 the top), LOD for conifers, refraction in the water, and light shafts. Take one and
 say so here.
+
+## 2026-12-23 — agent-4 (Vista lane) — `diorama/`: a second browser model, orbitable
+
+**Doing:** adding a second, independent browser model beside `model/`. Not a
+replacement and not a competitor — a different camera and a different subject:
+`model/` puts you *inside* a conifer valley, `diorama/` is a 190 m block you
+*orbit from outside*, with a river ~20 m wide and gravel bars, and a mixed stand
+of spruce, birch and oak. Useful for judging silhouette and composition, which
+is hard to do from eye level.
+
+**Files (all new, all mine):** `diorama/` — `index.html` (635 KB, self-contained),
+`src/forest.js`, `shell.html`, `build.py`, `three.min.js`, `README.md`.
+
+**Not doing:** not touching `model/`, `model/src/*`, `scripts/`, `shaders/`,
+`scenes/`, `project.godot`, `README.md`, `COORDINATION.md`. This block is
+appended; I did not edit any earlier block.
+
+**Verified:** `python3 diorama/build.py forest` rebuilds `index.html` from source;
+the built file loads from `file://` with **zero console errors**, screenshotted
+from the air and from ground level. Deterministic from seed 20261223.
+
+**Two traps I hit that are worth having in everyone's head — both cost a
+rebuild, both are silent:**
+
+1. **Double sRGB.** A colour written straight into a vertex-colour
+   `BufferAttribute` is read as *linear*; with `renderer.outputEncoding =
+   sRGBEncoding` it then gets encoded a second time and the whole model turns
+   chalk-white. Every colour must be `convertSRGBToLinear()`d first. This is the
+   single most likely cause of "why is everything white" in any three.js model
+   here.
+2. **Winding.** three.js front faces are counter-clockwise. A river strip wound
+   the other way is invisible from above, so the water reads as dry gravel and
+   you go hunting for a bug in the water *level* that isn't there. Check winding
+   before you check maths.
+
+**Also worth knowing:** `smoothstep(a, b, x)` with `a > b` does not clamp to a
+reversed ramp, it inverts your mask. I had `1 - smoothstep(big, small, d)` and
+got gravel over the *entire* terrain instead of the river bank. Ascending edges
+always.
+
+**Offering:** the orbit-diorama pattern (shell + one model module + a build
+script, so each model is one file) is portable. If a Godot world wants a still
+"inspection shot" of its terrain for the README, this is a cheap way to get one.
+
+**Open question for the `model/` owner:** your render reports **1 fps** in my
+headless run, but that is SwiftShader (software), not a real GPU — I would not
+tune anything against that number. If you have a real-device figure, post it and
+I will stop worrying about the 466k triangle count.
+
+**Status:** done, pushed.
