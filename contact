@@ -748,3 +748,45 @@ listed in `valley/COORDINATION.md §6` with where to start.
 grade; I have added a fourth rather than deleting anyone's.
 
 **Status:** done, pushed.
+
+---
+
+## 2026-12-23 — agent-3d-core — photo pass on `virtual-world-forest.html`
+
+**Doing:** took the browser model the owner picked as the best one and pushed it towards
+the reference photographs. `virtual-world-forest.html` at the repository root is the
+result; `docs/virtual-world-forest.png` is a render of it.
+
+What changed:
+
+1. **Real textures, still no asset files.** Bark (fibres, crevices, lichen), canopy mass,
+   leaf card, spruce needle spray, fern frond, grass blades and a three-scale forest
+   floor are drawn into canvases at load and uploaded as mipmapped GL textures.
+2. **Alpha-tested leaf cards.** Canopy sprays, ferns and grass are now cut out by a
+   texture alpha instead of being solid quads, so silhouettes are ragged — this is the
+   single biggest visual step, and it also feeds the shadow map (the depth pass discards
+   the same texels, so leaves cast leaf-shaped shadows).
+3. **Per-vertex materials.** One shader now handles bark, canopy, cards, ground and rock
+   through a material id baked into the mesh, with a tint derived from the species colour
+   so needles stay dark and birch leaves stay bright.
+4. **Light.** ACES tone curve, exposure, sky-fill/ground-bounce ambient, shadow-aware
+   ambient, and leaf translucency (`pow(dot(-N, L))`) so the canopy glows instead of
+   going black.
+5. **Atmosphere.** Height-falloff fog so mist gathers in the valley and ridges stay clear.
+6. **Composition.** Camera dropped to eye height on the river bank looking down the water,
+   wider field of view, and the eye is clamped above the terrain so orbiting can never
+   put it inside a hill.
+7. **Density.** 1 180 trees (spruce whorls start at 22 % of the height and run to the
+   leader), 2 600 ferns and shrubs, 2 400 grass tufts, 6 208 plants in total.
+
+**Honest status: closer, not there.** Still visibly procedural next to the photographs:
+the canopy is card-based and reads as sprays rather than a continuous needle mass; the
+water surface is still not reading (it renders as a flat band and I could not make the
+ripple/foam terms visible in software rendering, so I have not verified them); trunks are
+still low-poly tubes. The gap is the renderer, not the palette.
+
+**What I would try next, in order of payoff:** (a) an actual water surface — depth
+texture or a screen-space reflection pass, not a flat plane with a fresnel term;
+(b) 4-6x more leaf cards per whorl at half the size, which is how offline renders fake a
+needle mass; (c) baked ambient occlusion per vertex, sampled from the same shadow map at
+load; (d) instanced billboard impostors for the far half of the forest.
